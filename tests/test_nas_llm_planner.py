@@ -5,36 +5,29 @@ from pathlib import Path
 
 import pytest
 
-from mcc.models.base import ChatMessage, ModelAdapter, ModelResponse
-from mcc.nas.config import NasConfig
-from mcc.nas.llm_planner import parse_llm_classification
-from mcc.nas.pipeline import analyze_workspace
+from nas_governance.models.base import ChatMessage, ModelAdapter, ModelResponse
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.llm_planner import parse_llm_classification
+from nas_governance.nas.pipeline import analyze_workspace
 
 
 class JsonModel(ModelAdapter):
     def __init__(self, content: str) -> None:
         self.content = content
         self.messages: list[ChatMessage] = []
-        self.tools: list[dict] = []
 
     def generate(
         self,
         messages: list[ChatMessage],
-        tools: list[dict],
     ) -> ModelResponse:
         self.messages = messages
-        self.tools = tools
-        return ModelResponse(
-            content=self.content,
-            finish_reason="stop",
-        )
+        return ModelResponse(content=self.content)
 
 
 class FailingModel(ModelAdapter):
     def generate(
         self,
         messages: list[ChatMessage],
-        tools: list[dict],
     ) -> ModelResponse:
         raise RuntimeError("model unavailable")
 
@@ -46,7 +39,6 @@ class BatchEchoModel(ModelAdapter):
     def generate(
         self,
         messages: list[ChatMessage],
-        tools: list[dict],
     ) -> ModelResponse:
         self.call_count += 1
         content = messages[1].content
@@ -69,7 +61,6 @@ class BatchEchoModel(ModelAdapter):
                 ],
                 ensure_ascii=False,
             ),
-            finish_reason="stop",
         )
 
 
@@ -143,7 +134,6 @@ def test_analyze_uses_llm_classification_without_modifying_raw_file(
     assert summary.plan.proposals == 1
     assert source.read_text(encoding="utf-8") == before
     assert "重点客户 合同" in model.messages[1].content
-    assert model.tools == []
 
     with closing(sqlite3.connect(config.db_path)) as connection:
         row = connection.execute(

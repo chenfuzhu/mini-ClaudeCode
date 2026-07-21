@@ -6,18 +6,18 @@ from pathlib import Path
 
 import pytest
 
-import mcc.nas.scanner as scanner
-from mcc.nas.config import NasConfig
-from mcc.nas.db import (
+import nas_governance.nas.scanner as scanner
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.db import (
     SCHEMA_VERSION,
     complete_scan_run,
     connect,
     create_scan_run,
     latest_scan_run_id,
 )
-from mcc.nas.fingerprint import fingerprint_scan
-from mcc.nas.locking import WorkspaceLockError, workspace_lock
-from mcc.nas.text_extract import extract_text_for_scan
+from nas_governance.nas.fingerprint import fingerprint_scan
+from nas_governance.nas.locking import WorkspaceLockError, workspace_lock
+from nas_governance.nas.text_extract import extract_text_for_scan
 
 
 def test_database_context_migrates_and_really_closes(tmp_path: Path) -> None:

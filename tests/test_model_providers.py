@@ -1,4 +1,4 @@
-from mcc.models.providers import (
+from nas_governance.models.providers import (
     QWEN37_PLUS_BASE_URL,
     QWEN37_PLUS_CHAT_BASE_URL,
     QWEN37_PLUS_MODEL,

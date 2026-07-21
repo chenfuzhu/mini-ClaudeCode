@@ -6,13 +6,13 @@ from unittest.mock import patch
 
 import pytest
 
-from mcc.nas.config import NasConfig
-from mcc.nas.db import connect, log_audit, verify_audit_chain
-from mcc.nas.fingerprint import fingerprint_scan
-from mcc.nas.governance import approve_plan_from_csv, execute_plan
-from mcc.nas.pipeline import analyze_workspace
-from mcc.nas.quality import evaluate_quality_gate, write_quality_reports
-from mcc.nas.search import search_documents
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.db import connect, log_audit, verify_audit_chain
+from nas_governance.nas.fingerprint import fingerprint_scan
+from nas_governance.nas.governance import approve_plan_from_csv, execute_plan
+from nas_governance.nas.pipeline import analyze_workspace
+from nas_governance.nas.quality import evaluate_quality_gate, write_quality_reports
+from nas_governance.nas.search import search_documents
 
 
 def approve_all(path: Path) -> None:
@@ -75,7 +75,7 @@ def test_apply_recomputes_stale_quality_gate_and_audits_block(
     )
 
     with patch(
-        "mcc.nas.fingerprint.sha256_file_under",
+        "nas_governance.nas.fingerprint.sha256_file_under",
         side_effect=OSError("simulated NAS read failure"),
     ):
         fingerprint_scan(config, summary.scan.scan_run_id)

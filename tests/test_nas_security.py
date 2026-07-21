@@ -1,6 +1,7 @@
-from mcc.nas.security import (
+from nas_governance.nas.security import (
     chained_digest,
     classify_sensitivity,
+    current_integrity_settings,
     redact_text,
     sanitize_csv_cell,
 )
@@ -30,7 +31,8 @@ def test_sanitize_csv_cell_neutralizes_formula() -> None:
 
 
 def test_chained_digest_depends_on_history_and_optional_key(monkeypatch) -> None:
-    monkeypatch.delenv("MCC_AUDIT_HMAC_KEY", raising=False)
+    monkeypatch.delenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY", raising=False)
+    monkeypatch.delenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY_ID", raising=False)
     payload = {"event": "scan", "count": 2}
     first = chained_digest(payload)
     second = chained_digest(payload, previous_digest=first)
@@ -38,3 +40,19 @@ def test_chained_digest_depends_on_history_and_optional_key(monkeypatch) -> None
 
     assert first != second
     assert signed != first
+
+
+def test_integrity_settings_use_namespaced_key(monkeypatch) -> None:
+    monkeypatch.setenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY", "governance-key")
+    monkeypatch.setenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY_ID", "governance-key-id")
+    expected_settings = (
+        2,
+        "governance-key",
+        "governance-key-id",
+    )
+
+    assert current_integrity_settings() == expected_settings
+    assert chained_digest({"event": "signed"}) != chained_digest(
+        {"event": "signed"},
+        use_environment_key=False,
+    )

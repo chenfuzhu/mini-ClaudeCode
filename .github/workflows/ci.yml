@@ -1,4 +1,4 @@
-name: CI
+name: NAS-GovernanceAgent CI
 
 on:
   push:
@@ -18,5 +18,5 @@ jobs:
           python-version: "3.11"
       - run: uv sync --frozen --all-groups
       - run: uv run ruff check .
-      - run: uv run mypy mcc
-      - run: uv run pytest -W error --cov=mcc --cov-report=term-missing
+      - run: uv run mypy nas_governance
+      - run: uv run pytest -W error --cov=nas_governance --cov-report=term-missing

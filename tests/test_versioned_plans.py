@@ -4,14 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from mcc.nas.config import NasConfig
-from mcc.nas.db import connect, verify_audit_chain
-from mcc.nas.governance import approve_plan_from_csv, execute_plan
-from mcc.nas.pipeline import analyze_workspace
-from mcc.nas.planner import generate_migration_plan
-from mcc.nas.reports import generate_reports
-from mcc.nas.search import search_documents
-from mcc.nas.versioned_plans import verify_plan_review_chain
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.db import connect, verify_audit_chain
+from nas_governance.nas.governance import approve_plan_from_csv, execute_plan
+from nas_governance.nas.pipeline import analyze_workspace
+from nas_governance.nas.planner import generate_migration_plan
+from nas_governance.nas.reports import generate_reports
+from nas_governance.nas.search import search_documents
+from nas_governance.nas.versioned_plans import verify_plan_review_chain
 
 
 def test_plan_snapshots_are_versioned_and_source_fields_are_immutable(
@@ -223,7 +223,7 @@ def test_integrity_chains_survive_enabling_hmac_on_existing_workspace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("MCC_AUDIT_HMAC_KEY", raising=False)
+    monkeypatch.delenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY", raising=False)
     config = analyzed_workspace(tmp_path)
     plan_path = config.output_reports_dir / "migration_plan.csv"
     rewrite_plan(plan_path, status="approved", review_comment="unsigned review")
@@ -233,7 +233,7 @@ def test_integrity_chains_survive_enabling_hmac_on_existing_workspace(
         reviewer="alice",
     )
 
-    monkeypatch.setenv("MCC_AUDIT_HMAC_KEY", "persistent-test-key")
+    monkeypatch.setenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY", "persistent-test-key")
     generate_reports(config)
     rewrite_plan(plan_path, status="rejected", review_comment="signed review")
     approve_plan_from_csv(
@@ -263,7 +263,7 @@ def test_integrity_chains_survive_enabling_hmac_on_existing_workspace(
     assert audit_versions == {1, 2}
     assert review_versions == {1, 2}
 
-    monkeypatch.delenv("MCC_AUDIT_HMAC_KEY")
+    monkeypatch.delenv("NAS_GOVERNANCE_AUDIT_HMAC_KEY")
     with connect(config.db_path) as connection:
         audit_valid_without_key, _ = verify_audit_chain(connection)
         review_valid_without_key, _ = verify_plan_review_chain(connection)

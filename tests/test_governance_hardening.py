@@ -7,15 +7,15 @@ from unittest.mock import patch
 
 import pytest
 
-from mcc.nas.config import NasConfig
-from mcc.nas.db import connect
-from mcc.nas.governance import (
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.db import connect
+from nas_governance.nas.governance import (
     approve_plan_from_csv,
     execute_plan,
     generate_rollback_plan,
 )
-from mcc.nas.pipeline import analyze_workspace
-from mcc.nas.versioned_plans import review_plan_item
+from nas_governance.nas.pipeline import analyze_workspace
+from nas_governance.nas.versioned_plans import review_plan_item
 
 
 def test_apply_rejects_source_that_changed_after_scan(tmp_path: Path) -> None:
@@ -122,7 +122,7 @@ def test_failed_copy_cleans_temporary_and_target_files(tmp_path: Path) -> None:
     def write_corrupt_copy(_source: Path, destination: Path) -> None:
         Path(destination).write_text("corrupt", encoding="utf-8")
 
-    with patch("mcc.nas.governance.shutil.copy2", side_effect=write_corrupt_copy):
+    with patch("nas_governance.nas.governance.shutil.copy2", side_effect=write_corrupt_copy):
         summary = execute_plan(config, apply=True)
 
     assert summary.failed == 1
@@ -161,7 +161,7 @@ def test_atomic_publish_never_overwrites_concurrently_created_target(
         Path(destination).write_text("competing writer", encoding="utf-8")
         original_link(source, destination)
 
-    with patch("mcc.nas.governance.os.link", side_effect=create_competing_target):
+    with patch("nas_governance.nas.governance.os.link", side_effect=create_competing_target):
         summary = execute_plan(config, apply=True)
 
     assert summary.failed == 1
@@ -172,7 +172,7 @@ def test_execution_journal_survives_report_write_failure(tmp_path: Path) -> None
     config = prepare_approved_plan(tmp_path / "workspace", {"report.txt": "source"})
 
     with patch(
-        "mcc.nas.governance.write_execution_report",
+        "nas_governance.nas.governance.write_execution_report",
         side_effect=OSError("reports filesystem full"),
     ):
         with pytest.raises(OSError, match="filesystem full"):

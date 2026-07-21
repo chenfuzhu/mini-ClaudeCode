@@ -8,21 +8,21 @@ from pathlib import Path
 from pypdf import PdfWriter
 from typer.testing import CliRunner
 
-from mcc.nas.cli import nas_app
-from mcc.nas.config import NasConfig
-from mcc.nas.duplicates import detect_duplicates
-from mcc.nas.fingerprint import fingerprint_scan, sha256_file
-from mcc.nas.governance import (
+from nas_governance.nas.cli import nas_app
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.duplicates import detect_duplicates
+from nas_governance.nas.fingerprint import fingerprint_scan, sha256_file
+from nas_governance.nas.governance import (
     approve_plan_from_csv,
     execute_plan,
     generate_rollback_plan,
 )
-from mcc.nas.pipeline import analyze_workspace
-from mcc.nas.planner import generate_migration_plan
-from mcc.nas.reports import generate_reports
-from mcc.nas.scanner import scan_workspace
-from mcc.nas.search import search_documents
-from mcc.nas.text_extract import extract_text, extract_text_for_scan
+from nas_governance.nas.pipeline import analyze_workspace
+from nas_governance.nas.planner import generate_migration_plan
+from nas_governance.nas.reports import generate_reports
+from nas_governance.nas.scanner import scan_workspace
+from nas_governance.nas.search import search_documents
+from nas_governance.nas.text_extract import extract_text, extract_text_for_scan
 
 
 def test_nas_config_initializes_workspace_dirs(tmp_path: Path) -> None:

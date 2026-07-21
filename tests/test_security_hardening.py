@@ -3,59 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from mcc.nas.llm_planner import build_llm_context, classification_from_payload
-from mcc.nas.text_extract import extract_docx_text
-from mcc.runtime.permissions import PermissionDecision, PermissionPolicy
-from mcc.tools.list_files import list_files
-from mcc.tools.read_file import read_file
-from mcc.tools.registry import create_default_registry
-
-
-def test_read_and_list_are_confined_to_workspace(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    workspace = tmp_path / "workspace"
-    outside = tmp_path / "outside.txt"
-    workspace.mkdir()
-    outside.write_text("secret", encoding="utf-8")
-    monkeypatch.chdir(workspace)
-
-    with pytest.raises(PermissionError):
-        read_file(outside)
-    with pytest.raises(PermissionError):
-        list_files(str(tmp_path))
-
-    policy = PermissionPolicy()
-    assert policy.evaluate("read_file", {"path": str(outside)}) == (
-        PermissionDecision.DENY
-    )
-
-
-def test_list_files_prunes_symlink_directories(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    workspace = tmp_path / "workspace"
-    outside = tmp_path / "outside"
-    workspace.mkdir()
-    outside.mkdir()
-    (outside / "secret.txt").write_text("secret", encoding="utf-8")
-    (workspace / "outside-link").symlink_to(outside, target_is_directory=True)
-    (workspace / "visible.txt").write_text("ok", encoding="utf-8")
-    monkeypatch.chdir(workspace)
-
-    assert list_files(".") == ["visible.txt"]
-
-
-def test_model_registry_excludes_shell_by_default() -> None:
-    registry = create_default_registry()
-
-    assert "shell" not in {tool.name for tool in registry.list_tools()}
-    assert "shell" in {
-        tool.name
-        for tool in create_default_registry(include_shell=True).list_tools()
-    }
+from nas_governance.nas.llm_planner import build_llm_context, classification_from_payload
+from nas_governance.nas.text_extract import extract_docx_text
 
 
 def test_llm_context_redacts_identifiers_and_marks_restricted() -> None:
