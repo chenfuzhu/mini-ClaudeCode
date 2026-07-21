@@ -2,11 +2,10 @@ from typing import Any
 
 import pytest
 
-from mcc.models.base import ChatMessage
-from mcc.models.openai_compatible import (
+from nas_governance.models.base import ChatMessage
+from nas_governance.models.openai_compatible import (
     OpenAICompatibleAdapter,
     OpenAICompatibleConfig,
-    parse_arguments,
 )
 
 
@@ -33,14 +32,12 @@ class RecordingTransport:
         return self.response
 
 
-def test_chat_adapter_posts_chat_completion_payload_and_parses_text() -> None:
+def test_chat_adapter_is_text_only() -> None:
     transport = RecordingTransport(
         response={
             "choices": [
                 {
-                    "message": {
-                        "content": "hello",
-                    },
+                    "message": {"content": "classification-json"},
                     "finish_reason": "stop",
                 }
             ]
@@ -58,103 +55,27 @@ def test_chat_adapter_posts_chat_completion_payload_and_parses_text() -> None:
     )
 
     response = adapter.generate(
-        messages=[
-            ChatMessage(
-                role="user",
-                content="hi",
-            )
-        ],
-        tools=[
-            {
-                "name": "search_documents",
-                "description": "Search docs.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                        }
-                    },
-                    "required": ["query"],
-                },
-            }
-        ],
+        messages=[ChatMessage(role="user", content="classify this document")]
     )
 
-    assert response.content == "hello"
-    assert response.finish_reason == "stop"
+    assert response.content == "classification-json"
     call = transport.calls[0]
     assert call["url"] == "https://provider.example/v1/chat/completions"
     assert call["headers"]["Authorization"] == "Bearer secret"
     assert call["timeout"] == 12
-    assert call["payload"]["model"] == "test-model"
-    assert call["payload"]["messages"] == [
-        {
-            "role": "user",
-            "content": "hi",
-        }
-    ]
-    assert call["payload"]["tools"][0] == {
-        "type": "function",
-        "function": {
-            "name": "search_documents",
-            "description": "Search docs.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                    }
-                },
-                "required": ["query"],
-            },
-        },
+    assert call["payload"] == {
+        "model": "test-model",
+        "messages": [
+            {
+                "role": "user",
+                "content": "classify this document",
+            }
+        ],
     }
+    assert "tools" not in call["payload"]
 
 
-def test_chat_adapter_parses_tool_calls() -> None:
-    transport = RecordingTransport(
-        response={
-            "choices": [
-                {
-                    "message": {
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "call-1",
-                                "type": "function",
-                                "function": {
-                                    "name": "scan_files",
-                                    "arguments": "{\"root\":\"00_raw_import\"}",
-                                },
-                            }
-                        ],
-                    },
-                    "finish_reason": "tool_calls",
-                }
-            ]
-        }
-    )
-    adapter = OpenAICompatibleAdapter(
-        config=OpenAICompatibleConfig(
-            model="test-model",
-            api_mode="chat",
-        ),
-        http_post=transport,
-    )
-
-    response = adapter.generate(messages=[], tools=[])
-
-    assert response.finish_reason == "tool_calls"
-    assert len(response.tool_calls) == 1
-    assert response.tool_calls[0].call_id == "call-1"
-    assert response.tool_calls[0].name == "scan_files"
-    assert response.tool_calls[0].arguments == {
-        "root": "00_raw_import",
-    }
-
-
-def test_responses_adapter_posts_responses_payload_and_parses_text_and_tool_call() -> None:
+def test_responses_adapter_is_text_only() -> None:
     transport = RecordingTransport(
         response={
             "output": [
@@ -163,16 +84,10 @@ def test_responses_adapter_posts_responses_payload_and_parses_text_and_tool_call
                     "content": [
                         {
                             "type": "output_text",
-                            "text": "I will search.",
+                            "text": "classification-json",
                         }
                     ],
-                },
-                {
-                    "type": "function_call",
-                    "call_id": "call-2",
-                    "name": "search_documents",
-                    "arguments": "{\"query\":\"合同\"}",
-                },
+                }
             ]
         }
     )
@@ -181,12 +96,8 @@ def test_responses_adapter_posts_responses_payload_and_parses_text_and_tool_call
             model="test-model",
             api_mode="responses",
             base_url="http://localhost:8080/v1",
-            extra_headers={
-                "X-Provider": "local",
-            },
-            extra_body={
-                "temperature": 0,
-            },
+            extra_headers={"X-Provider": "local"},
+            extra_body={"temperature": 0},
         ),
         http_post=transport,
     )
@@ -194,103 +105,81 @@ def test_responses_adapter_posts_responses_payload_and_parses_text_and_tool_call
     response = adapter.generate(
         messages=[
             ChatMessage(
-                role="developer",
-                content="Only use sanitized metadata.",
+                role="system",
+                content="Only classify sanitized NAS metadata.",
             ),
-            ChatMessage(
-                role="user",
-                content="找合同",
-            ),
-            ChatMessage(
-                role="tool",
-                tool_call_id="call-old",
-                content="{\"ok\":true}",
-            ),
-        ],
-        tools=[
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_documents",
-                    "description": "Search docs.",
-                    "parameters": {
-                        "type": "object",
-                    },
-                },
-            }
-        ],
+            ChatMessage(role="user", content="classify this document"),
+        ]
     )
 
-    assert response.content == "I will search."
-    assert response.finish_reason == "tool_calls"
-    assert response.tool_calls[0].call_id == "call-2"
-    assert response.tool_calls[0].name == "search_documents"
-    assert response.tool_calls[0].arguments == {
-        "query": "合同",
-    }
-
+    assert response.content == "classification-json"
     call = transport.calls[0]
     assert call["url"] == "http://localhost:8080/v1/responses"
     assert call["headers"]["X-Provider"] == "local"
     assert "Authorization" not in call["headers"]
-    assert call["payload"]["temperature"] == 0
-    assert call["payload"]["input"] == [
-        {
-            "type": "message",
-            "role": "developer",
-            "content": [
-                {
-                    "type": "input_text",
-                    "text": "Only use sanitized metadata.",
-                }
-            ],
-        },
-        {
-            "type": "message",
-            "role": "user",
-            "content": [
-                {
-                    "type": "input_text",
-                    "text": "找合同",
-                }
-            ],
-        },
-        {
-            "type": "function_call_output",
-            "call_id": "call-old",
-            "output": "{\"ok\":true}",
-        },
-    ]
-    assert call["payload"]["tools"] == [
-        {
-            "type": "function",
-            "name": "search_documents",
-            "description": "Search docs.",
-            "parameters": {
-                "type": "object",
+    assert call["payload"] == {
+        "model": "test-model",
+        "input": [
+            {
+                "type": "message",
+                "role": "system",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "Only classify sanitized NAS metadata.",
+                    }
+                ],
             },
-        }
-    ]
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "classify this document",
+                    }
+                ],
+            },
+        ],
+        "temperature": 0,
+    }
+    assert "tools" not in call["payload"]
 
 
-def test_responses_tool_message_requires_tool_call_id() -> None:
-    adapter = OpenAICompatibleAdapter(
-        config=OpenAICompatibleConfig(
-            model="test-model",
-            api_mode="responses",
-        ),
-        http_post=RecordingTransport(response={"output": []}),
-    )
+def test_chat_message_rejects_generic_tool_role() -> None:
+    with pytest.raises(ValueError):
+        ChatMessage(role="tool", content="{}")  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="tool_call_id"):
-        adapter.generate(
-            messages=[
-                ChatMessage(
-                    role="tool",
-                    content="{}",
-                )
-            ],
-            tools=[],
+    with pytest.raises(ValueError):
+        ChatMessage(  # type: ignore[call-arg]
+            role="user",
+            content="{}",
+            tool_call_id="removed",
+        )
+
+
+@pytest.mark.parametrize(
+    "reserved_field",
+    [
+        "model",
+        "messages",
+        "input",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "functions",
+        "function_call",
+    ],
+)
+def test_adapter_rejects_reserved_extra_body_fields(
+    reserved_field: str,
+) -> None:
+    with pytest.raises(ValueError, match="保留字段"):
+        OpenAICompatibleAdapter(
+            config=OpenAICompatibleConfig(
+                model="test-model",
+                extra_body={reserved_field: []},
+            )
         )
 
 
@@ -308,9 +197,3 @@ def test_openai_config_from_env() -> None:
     assert config.api_mode == "responses"
     assert config.base_url == "http://localhost:8000/v1"
     assert config.api_key == "env-key"
-
-
-def test_parse_arguments_preserves_invalid_json_as_raw() -> None:
-    assert parse_arguments("not-json") == {
-        "__raw_arguments": "not-json",
-    }

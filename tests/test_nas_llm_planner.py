@@ -1,37 +1,33 @@
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
-from mcc.models.base import ChatMessage, ModelAdapter, ModelResponse
-from mcc.nas.config import NasConfig
-from mcc.nas.llm_planner import parse_llm_classification
-from mcc.nas.pipeline import analyze_workspace
+import pytest
+
+from nas_governance.models.base import ChatMessage, ModelAdapter, ModelResponse
+from nas_governance.nas.config import NasConfig
+from nas_governance.nas.llm_planner import parse_llm_classification
+from nas_governance.nas.pipeline import analyze_workspace
 
 
 class JsonModel(ModelAdapter):
     def __init__(self, content: str) -> None:
         self.content = content
         self.messages: list[ChatMessage] = []
-        self.tools: list[dict] = []
 
     def generate(
         self,
         messages: list[ChatMessage],
-        tools: list[dict],
     ) -> ModelResponse:
         self.messages = messages
-        self.tools = tools
-        return ModelResponse(
-            content=self.content,
-            finish_reason="stop",
-        )
+        return ModelResponse(content=self.content)
 
 
 class FailingModel(ModelAdapter):
     def generate(
         self,
         messages: list[ChatMessage],
-        tools: list[dict],
     ) -> ModelResponse:
         raise RuntimeError("model unavailable")
 
@@ -43,7 +39,6 @@ class BatchEchoModel(ModelAdapter):
     def generate(
         self,
         messages: list[ChatMessage],
-        tools: list[dict],
     ) -> ModelResponse:
         self.call_count += 1
         content = messages[1].content
@@ -66,7 +61,6 @@ class BatchEchoModel(ModelAdapter):
                 ],
                 ensure_ascii=False,
             ),
-            finish_reason="stop",
         )
 
 
@@ -97,6 +91,19 @@ def test_parse_llm_classification_accepts_json_fence() -> None:
     assert result.needs_review is False
 
 
+def test_core_pipeline_refuses_external_llm_without_explicit_consent(
+    tmp_path: Path,
+) -> None:
+    model = BatchEchoModel()
+    config = NasConfig.from_workspace(tmp_path)
+
+    with pytest.raises(PermissionError, match="allow_external_llm"):
+        analyze_workspace(config, model=model)
+
+    assert model.call_count == 0
+    assert not config.db_path.exists()
+
+
 def test_analyze_uses_llm_classification_without_modifying_raw_file(
     tmp_path: Path,
 ) -> None:
@@ -122,14 +129,13 @@ def test_analyze_uses_llm_classification_without_modifying_raw_file(
         """
     )
 
-    summary = analyze_workspace(config, model=model)
+    summary = analyze_workspace(config, model=model, allow_external_llm=True)
 
     assert summary.plan.proposals == 1
     assert source.read_text(encoding="utf-8") == before
     assert "重点客户 合同" in model.messages[1].content
-    assert model.tools == []
 
-    with sqlite3.connect(config.db_path) as connection:
+    with closing(sqlite3.connect(config.db_path)) as connection:
         row = connection.execute(
             """
             SELECT
@@ -144,6 +150,13 @@ def test_analyze_uses_llm_classification_without_modifying_raw_file(
             JOIN migration_proposals mp ON mp.file_id = cs.file_id
             """
         ).fetchone()
+        consent = connection.execute(
+            """
+            SELECT actor, model_identity, prompt_version, allow_restricted,
+                   eligible_file_count, redacted_metadata_only
+            FROM llm_consent_events
+            """
+        ).fetchone()
 
     assert row[0] == "销售部"
     assert row[1] == "contracts"
@@ -153,6 +166,10 @@ def test_analyze_uses_llm_classification_without_modifying_raw_file(
     assert "销售部__contracts__重点客户合同" in row[4]
     assert row[5] == 0
     assert row[6].startswith("LLM:")
+    assert consent is not None
+    assert consent[0]
+    assert consent[2].startswith("nas-llm-classification")
+    assert consent[3:] == (0, 1, 1)
 
 
 def test_llm_failure_falls_back_to_rules_and_marks_review(
@@ -165,12 +182,16 @@ def test_llm_failure_falls_back_to_rules_and_marks_review(
     source.parent.mkdir()
     source.write_text("重点客户 合同 金额 100\n", encoding="utf-8")
 
-    summary = analyze_workspace(config, model=FailingModel())
+    summary = analyze_workspace(
+        config,
+        model=FailingModel(),
+        allow_external_llm=True,
+    )
 
     assert summary.plan.proposals == 1
     assert summary.plan.needs_review == 1
 
-    with sqlite3.connect(config.db_path) as connection:
+    with closing(sqlite3.connect(config.db_path)) as connection:
         row = connection.execute(
             """
             SELECT
@@ -201,11 +222,13 @@ def test_llm_batching_and_cache_reuse(tmp_path: Path) -> None:
         config,
         model=model,
         llm_batch_size=10,
+        allow_external_llm=True,
     )
     second = analyze_workspace(
         config,
         model=model,
         llm_batch_size=10,
+        allow_external_llm=True,
     )
 
     assert first.plan.llm_requests == 1
@@ -214,7 +237,7 @@ def test_llm_batching_and_cache_reuse(tmp_path: Path) -> None:
     assert second.plan.llm_cache_hits == 2
     assert model.call_count == 1
 
-    with sqlite3.connect(config.db_path) as connection:
+    with closing(sqlite3.connect(config.db_path)) as connection:
         cache_count = connection.execute(
             """
             SELECT COUNT(*)
@@ -243,6 +266,7 @@ def test_llm_max_files_limits_model_calls(tmp_path: Path) -> None:
         llm_batch_size=10,
         llm_max_files=1,
         use_llm_cache=False,
+        allow_external_llm=True,
     )
 
     assert summary.plan.llm_requests == 1
