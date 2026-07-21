@@ -7,7 +7,6 @@ from mcc.models.openai_compatible import (
     OpenAICompatibleConfig,
 )
 
-
 QWEN37_PLUS_MODEL = "qwen3.7-plus"
 QWEN37_PLUS_RESPONSES_BASE_URL = (
     "https://llm-j6byztxd6dzjzfnl.cn-beijing.maas.aliyuncs.com"

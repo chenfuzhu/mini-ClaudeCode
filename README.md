@@ -1,313 +1,255 @@
 # NAS Document Governance Agent
 
-面向 Linux NAS 的企业文档治理 Agent。
+面向 Linux NAS 的存量文档盘点、治理规划、人工审核与受控复制工具。当前实现是一套本地 Python CLI：它把原始导入区视为只读数据源，先生成完整盘点快照和可审查计划，再由人员批准，最后才允许显式复制到正式库。
 
-本项目的长期目标是为公司内部文档提供一个可审计、可协作的人机交互入口：员工可以通过 Agent 查找 NAS 中的资料，也可以把文档交给 Agent 进行命名、归档和入库。
+> 当前版本已经覆盖 Phase 1 到受控执行的主要链路，但仍是内部试点级工具，不应被视为无需配置即可投入生产的成品。首次接入真实 NAS 前，请完成权限设计、离线备份、小样本试跑、人工抽查和恢复演练。
 
-但当前阶段的重点不是直接替代人工整理文件，而是先帮助公司完成存量资料治理规划。
+## 已实现能力
 
-## 项目背景
+本轮按七个阶段完成了工程与安全加固：
 
-公司现有大量资料分散在员工电脑、本地目录、共享盘和历史归档中。这些资料通常存在以下问题：
+1. **可复现基线**：项目由 Git 管理，使用 `uv.lock` 固定依赖，并提供 Python 3.11 CI。
+2. **可靠盘点**：SQLite 连接自动关闭；扫描、指纹、提取和报告任务使用工作区排他锁；扫描会记录逐文件错误和完成状态，并拒绝符号链接越界、目录环和不完整快照。
+3. **受控执行**：执行前重新校验源路径、目标路径和扫描时 SHA-256；检测计划内目标冲突及已存在目标；复制采用临时文件、`fsync`、哈希复核和原子发布，不移动或删除原始文件。
+4. **质量门禁**：检查扫描完成状态、快照完整性、扫描错误率、指纹缺失率和文本提取失败率。门禁未通过时仍可产出报告供排错，但禁止 `--apply`。
+5. **可审计审核**：每次生成不可变计划快照，计划项带版本号；审核 CSV 支持修改正式库内的目标路径、填写审核意见并使用行版本做并发冲突校验；审核人与事件进入防篡改链。
+6. **数据安全**：对邮箱、手机号、证件号、凭据和账号等常见敏感信息做规则脱敏与敏感级别标记；外部 LLM 必须显式授权；受限文档默认不外发、不出现在本地搜索结果中；数据库和报告尽力设置为仅当前用户可读写。
+7. **检索与验证**：使用 SQLite FTS5 检索路径、摘要、关键词和计划目标；重复检测区分完全重复和候选重复；测试覆盖扫描安全、分类、检索、质量门禁、审核、执行与性能边界。
 
-- 文件来源割裂，目录结构不统一。
-- 同一资料存在多个副本或多个历史版本。
-- 文件命名缺少规范，难以判断内容、归属和版本。
-- 项目、客户、部门、业务流程之间的边界不清晰。
-- 人工迁移到 NAS 后，仍然需要系统化盘点、去重、分类和治理。
+支持的文本提取格式包括 TXT、Markdown、CSV、PDF、DOCX、XLSX 和 PPTX。旧版 DOC、XLS、PPT 及其他格式仍会进入 inventory，但默认只做元数据盘点。
 
-本项目希望在资料正式治理前，先通过 Agent 对 NAS 新空间中的原始导入资料进行盘点和分析，辅助团队制定目录结构、命名规范和迁移计划。
-
-## 当前阶段
-
-第一阶段：存量资料盘点与治理规划。
-
-Agent 在这一阶段应主要负责：
-
-- 扫描 NAS 原始导入区，生成文件清单。
-- 提取文件路径、名称、扩展名、大小、修改时间等基础元数据。
-- 识别完全重复文件和疑似重复文件。
-- 基于路径、文件名和文档内容，辅助判断资料归属。
-- 生成目录结构建议。
-- 生成文件命名规范建议。
-- 生成可审查的迁移和重命名计划。
-
-重要原则：第一阶段默认只生成治理方案，不直接移动、删除或重命名原始文件。
-
-## 长期目标
-
-第二阶段：文档入库与交互式检索 Agent。
-
-当目录规划和命名规范稳定后，Agent 将演进为公司内部文档管理入口：
-
-- 员工上传文档后，Agent 自动识别内容并建议文件名。
-- Agent 根据治理规则把文档归档到正确目录。
-- 员工通过自然语言查询资料，不必了解 NAS 的底层目录结构。
-- Agent 返回文档路径、摘要、版本信息和相关资料。
-- 所有入库、重命名、移动和检索行为保留审计记录。
-
-## 建议的 NAS 工作区结构
+## 工作区结构
 
 ```text
 /nas/company-docs/
-  00_raw_import/          # 员工电脑资料原始导入区，只读保留
-  01_inventory/           # 文件清单、hash、基础元数据
-  02_analysis/            # 重复文件、相似文件、聚类结果
-  03_proposals/           # Agent 生成的目录和命名治理方案
-  04_reviewed_plan/       # 人工确认后的治理方案
-  10_managed_library/     # 正式治理后的文档库
+  00_raw_import/          # 原始导入区；扫描和执行均把它视为只读源
+  01_inventory/           # SQLite inventory、锁和过程状态
+  02_analysis/            # 分析过程输出
+  03_proposals/           # 盘点、质量、安全与迁移建议报告
+  04_reviewed_plan/       # 每次 dry-run/apply 的报告、manifest、回滚建议
+  10_managed_library/     # 审核通过后唯一允许写入的正式库
 ```
 
-## 计划中的核心能力
+如果 `--raw-import-dir` 使用绝对路径挂载外部 NAS 源，执行阶段仍会严格把该目录作为允许的源边界；目标始终必须位于当前工作区的 `10_managed_library`。
 
-```text
-scan_files              # 扫描 NAS 原始资料
-fingerprint_files       # 计算 hash、大小、mtime，用于识别完全重复
-extract_metadata        # 提取扩展名、时间、路径等基础特征
-extract_text            # 从 PDF、DOCX、TXT、MD 等文件提取文本
-detect_duplicates       # 检测完全重复和疑似重复
-cluster_documents       # 按内容、路径、文件名聚类
-suggest_taxonomy        # 生成目录结构建议
-suggest_naming_rules    # 生成命名规范建议
-generate_migration_plan # 生成移动和重命名计划，默认 dry-run
-search_documents        # 在治理后的文档库中检索资料
-```
+## 环境要求与安装
 
-## 安全与治理原则
-
-- 原始导入区默认只读保留。
-- 所有批量移动、删除、重命名操作必须先 dry-run。
-- Agent 只能生成建议，关键治理动作需要人工确认。
-- 文件治理计划应可追溯、可回滚、可审计。
-- 通用 shell 能力应被严格限制，避免 Agent 越权操作 NAS。
-- 文档权限、敏感资料和审计日志应作为核心能力设计，而不是后期补丁。
-
-## 当前代码状态
-
-当前代码已经具备 Phase 1 的本地 CLI 原型：
-
-- Typer CLI 入口。
-- 工具注册表。
-- Pydantic 参数 schema。
-- 工具权限策略。
-- 工具执行器。
-- 基础文件读取、文件列表、写文件和 shell 工具。
-- Fake model adapter，用于测试模型工具调用流程。
-- `mcc nas` 命令组。
-- NAS 工作区初始化。
-- 原始导入区只读扫描。
-- SQLite inventory。
-- SHA-256 文件指纹。
-- TXT、MD、CSV、PDF、DOCX、XLSX、PPTX 文本提取。
-- 完全重复和疑似重复检测。
-- dry-run 迁移和命名计划。
-- Markdown、CSV、JSON 治理报告输出。
-- 治理评估报告、质量信号统计和机器可读治理指标。
-- 人工审核 CSV 导入。
-- 默认 dry-run 的受控执行，显式 `--apply` 时复制到正式库。
-- 执行 manifest 和回滚计划生成。
-- 基于 SQLite 元数据和摘要的本地检索。
-- OpenAI-compatible 模型适配器，同时支持 Chat Completions API 和 Responses API。
-
-这些能力会逐步从通用 coding-agent 原型，收敛到 NAS 文档治理 Agent 的垂直工具链。
-
-## 本地开发
-
-安装依赖并运行测试：
+- Python 3.11 或更高版本
+- [`uv`](https://docs.astral.sh/uv/)（推荐）
+- 运行账户对工作区有适当权限；生产 NAS 应使用专用低权限账户
 
 ```bash
-uv run pytest -q
-```
-
-查看 CLI 帮助：
-
-```bash
+uv sync --frozen --all-groups
 uv run mcc --help
+uv run mcc nas --help
 ```
 
-查看已注册工具：
+## 快速开始
 
-```bash
-uv run mcc tools
-```
-
-以 JSON schema 形式查看模型可用工具：
-
-```bash
-uv run mcc tools --json
-```
-
-初始化 NAS 治理工作区：
+初始化工作区：
 
 ```bash
 uv run mcc nas init --workspace /nas/company-docs
 ```
 
-运行 Phase 1 只读分析流水线：
+把待治理资料放入 `00_raw_import` 后，先运行不调用外部模型的完整分析：
 
 ```bash
 uv run mcc nas analyze --workspace /nas/company-docs
 ```
 
-流水线会读取 `/nas/company-docs/00_raw_import`，并把 inventory、分析结果和治理建议写入工作区内的 `01_inventory`、`02_analysis`、`03_proposals`。
+这条命令依次执行扫描、SHA-256 指纹、文本提取、重复检测、质量门禁、计划生成和报告输出。分析阶段不会复制、移动、重命名或删除原始资料。
 
-常用报告输出在 `03_proposals`：
-
-- `inventory_summary.md`: 文件数量、大小、扩展名、可解析状态和重复组摘要。
-- `duplicates.csv`: 完全重复和疑似重复文件清单。
-- `unsupported_files.csv`: 暂不支持解析或只能做元数据盘点的文件。
-- `taxonomy_proposal.md`: 目录结构与归属、文档类型候选建议。
-- `naming_rules_proposal.md`: 命名规范建议。
-- `migration_plan.csv`: dry-run 迁移和重命名建议，供人工审核。
-- `governance_evaluation.md`: 面向负责人审阅的治理质量评估。
-- `quality_signals.csv`: 每个文件的低置信度、重复候选、仅元数据、通用文件名等质量信号。
-- `governance_metrics.json`: 后续程序可读取的治理指标。
-
-启用 Qwen 进行分类、命名和目录建议增强：
+也可以单独运行各阶段：
 
 ```bash
-uv run mcc nas analyze --workspace /nas/company-docs --use-llm
+uv run mcc nas scan -w /nas/company-docs
+uv run mcc nas fingerprint -w /nas/company-docs --scan-run-id 1
+uv run mcc nas extract-text -w /nas/company-docs --scan-run-id 1
+uv run mcc nas detect-duplicates -w /nas/company-docs --scan-run-id 1
+uv run mcc nas generate-plan -w /nas/company-docs --scan-run-id 1
+uv run mcc nas report -w /nas/company-docs --scan-run-id 1
 ```
 
-小规模试跑时建议限制 LLM 文件数量：
+多条写数据库或生成报告的命令不会在同一工作区并发执行。遇到排他锁错误时，应先确认是否确有另一个进程运行，不要直接删除锁文件规避检查。
+
+扫描、指纹、提取、LLM 规划、审核导入、质量门禁或执行只要出现部分失败，CLI 会保留诊断数据并以退出码 `2` 结束；自动化流程必须检查退出码，不能只判断是否生成了报告。
+
+## 质量门禁
+
+`analyze` 的默认阈值为：
+
+- 扫描错误率不高于 1%；
+- 指纹失败或缺失率为 0%；
+- 可解析文档的提取失败或缺失率不高于 5%。
+
+可以针对试点数据显式调整：
 
 ```bash
-uv run mcc nas analyze --workspace /nas/company-docs --use-llm --llm-max-files 50
+uv run mcc nas analyze -w /nas/company-docs \
+  --max-scan-error-rate 0.005 \
+  --max-fingerprint-error-rate 0 \
+  --max-text-extract-error-rate 0.02
 ```
 
-LLM 分类结果会缓存在 `01_inventory/inventory.sqlite` 中。相同文件上下文、相同模型和相同 prompt 版本再次运行时会复用缓存。如需强制重新调用模型：
+质量门禁结果写入 SQLite，同时输出 `quality_gate.md`、`quality_gate.json` 和 `stage_failures.csv`。阈值变宽不是错误修复；在批准计划前，应解释每个失败项并抽查 inventory 与源文件数量是否一致。
+
+## 报告
+
+常用输出位于 `03_proposals`：
+
+| 文件 | 用途 |
+| --- | --- |
+| `inventory_summary.md` | 文件数、大小、扩展名、解析状态和重复组概览 |
+| `duplicates.csv` | 完全重复与疑似重复文件清单 |
+| `unsupported_files.csv` | 不支持解析或仅做元数据盘点的文件 |
+| `taxonomy_proposal.md` | 目录归属和文档类型建议 |
+| `naming_rules_proposal.md` | 命名规范建议 |
+| `migration_plan.csv` | 带计划、计划项和行版本信息的人工审核入口；初始快照另存为 `migration_plan__<plan_id>.csv` |
+| `analysis_summary.json` | 机器可读盘点摘要 |
+| `governance_evaluation.md` | 面向负责人审阅的治理质量评估 |
+| `quality_signals.csv` | 低置信度、重复候选、仅元数据、通用文件名等逐文件信号 |
+| `governance_metrics.json` | 机器可读治理指标 |
+| `data_security_summary.json` | 敏感级别、脱敏统计与外部 LLM 授权事件摘要 |
+| `sensitive_documents.csv` | 需要重点控制的敏感文档清单 |
+| `quality_gate.md` / `.json` | 质量门禁的人读与机读结果 |
+| `stage_failures.csv` | 扫描、指纹和文本提取失败明细 |
+
+CSV 输出会中和可能被表格软件解释为公式的单元格。报告仍可能包含业务文件名、路径和摘要，因此必须按敏感数据管理，不能直接上传到公共工单或聊天系统。
+
+## 人工审核与受控执行
+
+1. 复制一份 `03_proposals/migration_plan.csv` 作为审核工作副本。
+2. 逐项检查来源、目标、置信度、敏感级别和重复信号。
+3. 把 `status` 改为 `approved`、`rejected`、`needs_review` 或保留 `pending`；需要时修改目标路径，并在 `review_comment` 填写依据。不要改动 `plan_id`、`plan_version`、`plan_item_id` 或 `row_version`。
+4. 导入审核结果并记录审核人：
 
 ```bash
-uv run mcc nas generate-plan --workspace /nas/company-docs --use-llm --no-llm-cache
+uv run mcc nas approve-plan \
+  --workspace /nas/company-docs \
+  --plan-csv 03_proposals/migration_plan.csv \
+  --reviewer "reviewer@example.com"
 ```
 
-默认每次模型请求最多带 8 个文件上下文，可按需要调整：
+导入时会校验计划身份和行版本；如果计划已被他人更新，应重新导出并审核，而不是覆盖新版本。只要有一行被跳过，已通过的行仍会保留，但命令以非零状态退出，便于自动化流程阻止后续执行。
 
-```bash
-uv run mcc nas analyze --workspace /nas/company-docs --use-llm --llm-batch-size 12
-```
-
-导入人工审核后的迁移计划：
-
-```bash
-uv run mcc nas approve-plan --workspace /nas/company-docs --plan-csv 03_proposals/migration_plan.csv
-```
-
-模拟执行已批准的计划：
+先做执行预演：
 
 ```bash
 uv run mcc nas execute-plan --workspace /nas/company-docs
 ```
 
-显式复制已批准文件到正式库：
+确认 `04_reviewed_plan/execution_dry-run_<id>.csv` 与对应 manifest 无误、质量门禁通过且备份可恢复后，才显式复制：
 
 ```bash
 uv run mcc nas execute-plan --workspace /nas/company-docs --apply
 ```
 
-搜索 inventory 和文本摘要：
+如果扫描使用了工作区外的绝对源目录，预演和正式执行必须传入同一个边界：
 
 ```bash
-uv run mcc nas search "合同 客户" --workspace /nas/company-docs
+uv run mcc nas execute-plan -w /nas/company-docs \
+  --raw-import-dir /mnt/source-nas \
+  --apply
 ```
 
-## 模型接入
+`--apply` 只复制 `approved` 项到正式库。每个源文件都会与扫描时 SHA-256 比较；路径越界、符号链接逃逸、源文件变化、目标已存在或多个计划项指向同一目标都会使整批 apply 在复制前停止，避免可预见的部分迁移。每次运行生成独立的执行 CSV 和 `backup_manifest_<mode>_<id>.json`，不会静默覆盖历史产物。
 
-当前提供 `OpenAICompatibleAdapter`，用于接入 OpenAI 官方接口或兼容 OpenAI 协议的私有/第三方模型网关。
-
-支持两种模式：
-
-- `api_mode="chat"`：请求 `/v1/chat/completions`。
-- `api_mode="responses"`：请求 `/v1/responses`。
-
-环境变量：
+生成某次 apply 的人工回滚建议：
 
 ```bash
-export OPENAI_MODEL="your-model"
-export OPENAI_BASE_URL="https://api.openai.com/v1"
-export OPENAI_API_KEY="your-api-key"
-export OPENAI_API_MODE="chat"  # chat 或 responses
+uv run mcc nas rollback-plan -w /nas/company-docs --execution-id 3
 ```
 
-示例：
+此命令只生成 `rollback_plan_execution_3.csv`，不会自动删除正式库文件。执行任何回滚前仍须核对 manifest、目标哈希和当前业务状态。
 
-```python
-from mcc.models import ChatMessage, OpenAICompatibleAdapter
+## 可选外部 LLM
 
-model = OpenAICompatibleAdapter.from_env()
-response = model.generate(
-    messages=[
-        ChatMessage(role="user", content="请根据摘要判断文档类型")
-    ],
-    tools=[],
-)
-```
-
-NAS 场景下，调用模型前应只传入文件名、相对路径、扩展名、摘要、关键词和统计特征，不直接传原始文档全文。
-
-### Qwen 3.7 Plus
-
-项目内置 `qwen3.7-plus` provider preset，默认使用 Responses API，并连接到阿里云兼容 OpenAI 协议 endpoint：
+默认分析完全在本地进行。`--use-llm` 会把脱敏后的文件名、相对路径、摘要、关键词和统计特征发送给已配置的外部模型，因此必须同时显式确认：
 
 ```bash
-export QWEN_API_KEY="your-api-key"
+uv run mcc nas analyze -w /nas/company-docs \
+  --use-llm \
+  --allow-external-llm \
+  --llm-max-files 50
 ```
 
-```python
-from mcc.models import ChatMessage, qwen37_plus_adapter
-
-model = qwen37_plus_adapter()
-response = model.generate(
-    messages=[
-        ChatMessage(role="user", content="请根据摘要判断文档类型")
-    ],
-    tools=[],
-)
-```
-
-也可以复制 `.env.example` 到本地 `.env` 后自行填入密钥。项目根目录运行 CLI 时会自动读取 `.env`；如果要手动加载到 shell 子进程，请使用：
+标记为 `restricted` 的文档默认不会发送。只有在数据政策明确允许时，才可额外增加：
 
 ```bash
-set -a
-source .env
-set +a
+--allow-restricted-llm
 ```
 
-`.env` 已被 `.gitignore` 忽略。
+该参数必须与 `--use-llm --allow-external-llm` 同时使用。规则脱敏不是匿名化保证，启用前仍需评估模型供应商、数据驻留、保留策略和传输内容。
 
-本地 Mac 模拟 NAS 时，可以使用任意临时目录作为 workspace：
+项目内置 `qwen3.7-plus` 的 OpenAI-compatible preset，可在仓库根目录创建未纳入 Git 的 `.env`：
 
 ```bash
-tmpdir=$(mktemp -d)
-uv run mcc nas init --workspace "$tmpdir"
-mkdir -p "$tmpdir/00_raw_import/员工电脑/项目A"
-cp /path/to/sample-docs/* "$tmpdir/00_raw_import/员工电脑/项目A/"
-uv run mcc nas analyze --workspace "$tmpdir" --use-llm --llm-max-files 20
-open "$tmpdir/03_proposals"
+cp .env.example .env
+chmod 600 .env
 ```
 
-## Roadmap
+主要变量为 `QWEN_API_MODE`、`QWEN_RESPONSES_API_KEY`、`QWEN_RESPONSES_BASE_URL`、`QWEN_CHAT_API_KEY` 和 `QWEN_CHAT_BASE_URL`。不要提交真实密钥。分类缓存存于 inventory；如需绕过缓存读取并刷新结果：
 
-### Phase 1: 存量资料治理规划
+```bash
+uv run mcc nas generate-plan -w /nas/company-docs \
+  --use-llm --allow-external-llm --no-llm-cache
+```
 
-- 扫描 NAS 原始导入区。
-- 建立文件 inventory。
-- 增加 hash 指纹和重复文件检测。
-- 支持 PDF、DOCX、TXT、MD 等文档文本提取。
-- 生成目录结构建议。
-- 生成命名规范建议。
-- 生成 dry-run 迁移计划。
+## 本地检索与审计校验
 
-### Phase 2: 受控治理执行
+FTS5 本地检索默认排除 `restricted` 文档：
 
-- 支持人工确认后的批量移动和重命名。
-- 保存治理计划和执行结果。
-- 支持回滚或人工修正。
-- 建立 SQLite 或其他轻量索引库。
+```bash
+uv run mcc nas search "合同 客户" -w /nas/company-docs
+```
 
-### Phase 3: 日常入库与检索
+只有在当前终端环境和操作者都具备权限时才使用：
 
-- 支持员工上传文档并自动建议命名和归档。
-- 支持自然语言查询 NAS 文档。
-- 支持文档摘要、版本关系和相关资料推荐。
-- 增加权限控制和审计日志。
+```bash
+uv run mcc nas search "人事" -w /nas/company-docs --include-restricted
+```
+
+校验主审计链和计划审核事件链：
+
+```bash
+uv run mcc nas verify-audit --workspace /nas/company-docs
+```
+
+审计链能暴露记录改写、链中断和多数中间记录删除，但数据库尾部截断仍需依靠外部锚点、备份或只写日志发现。设置 `MCC_AUDIT_HMAC_KEY` 可让新记录使用 HMAC；已有 SHA 链仍可继续校验，新记录会写入算法版本和派生 `key_id`。生产环境应通过独立秘密管理系统注入并稳定保管。当前实现不保存历史密钥，也不提供自动轮换流程；轮换前必须先设计旧密钥保留和迁移方案。
+
+## 安全边界
+
+- 原始导入区不会被治理执行修改；当前 apply 语义是“受控复制”，不是移动或删除。
+- 默认模型工具注册表不包含 shell；顶层 `mcc shell` 只供操作者显式调用，**没有沙箱**，不要向不可信输入开放。
+- 读取和列目录工具限制在当前工作区，拒绝符号链接逃逸，并设有文件大小/数量上限。
+- Office 压缩包、PDF 和文本提取设有体积、页数、成员大小和压缩比边界，但解析不可信文档仍应在隔离主机或容器中进行。
+- POSIX `0600/0700` 是尽力设置；某些 NAS、ACL、SMB 或 NFS 挂载不会完整遵循 chmod，必须由存储侧再配置访问控制。
+- 当前项目没有用户认证、集中式授权、恶意软件扫描、自动备份、远程审计汇聚或无人值守回滚。
+
+更完整的威胁模型和上线检查见 [SECURITY.md](SECURITY.md)。
+
+## 开发与验证
+
+提交前运行与 CI 一致的检查：
+
+```bash
+uv sync --frozen --all-groups
+uv run ruff check .
+uv run mypy mcc
+uv run pytest -W error --cov=mcc --cov-report=term-missing
+```
+
+覆盖率门槛为 75%。也可以做最小构建验证：
+
+```bash
+uv build
+uv run mcc nas --help
+```
+
+## 后续方向
+
+- 在真实 NAS/ACL 环境进行试点、负载测试、备份与恢复演练。
+- 接入企业身份、分级授权、集中密钥和外部不可变审计存储。
+- 增加恶意文件扫描、更多格式隔离解析与大规模增量索引。
+- 在稳定目录规范之上扩展日常入库、版本关系和自然语言检索。

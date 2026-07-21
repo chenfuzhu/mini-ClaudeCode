@@ -1,9 +1,12 @@
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from mcc.nas.config import NasConfig
 from mcc.nas.db import connect, fetch_files, latest_scan_run_id, log_audit, utc_now
+from mcc.nas.locking import workspace_locked
+from mcc.nas.safe_io import open_regular_file, open_regular_file_under
 
 
 @dataclass(frozen=True)
@@ -13,6 +16,7 @@ class FingerprintSummary:
     errors: int
 
 
+@workspace_locked("fingerprint")
 def fingerprint_scan(
     config: NasConfig,
     scan_run_id: int | None = None,
@@ -25,9 +29,12 @@ def fingerprint_scan(
         errors = 0
 
         for file_row in files:
-            file_path = config.raw_import_path / str(file_row["relative_path"])
+            relative_path = str(file_row["relative_path"])
             try:
-                digest = sha256_file(file_path)
+                digest = sha256_file_under(
+                    config.raw_import_path,
+                    relative_path,
+                )
                 status = "success"
                 error = None
                 processed += 1
@@ -86,9 +93,21 @@ def fingerprint_scan(
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        while chunk := file.read(chunk_size):
-            digest.update(chunk)
-    return digest.hexdigest()
+    with open_regular_file(path) as file:
+        return sha256_stream(file, chunk_size)
 
+
+def sha256_file_under(
+    root: Path,
+    relative_path: str | Path,
+    chunk_size: int = 1024 * 1024,
+) -> str:
+    with open_regular_file_under(root, relative_path) as file:
+        return sha256_stream(file, chunk_size)
+
+
+def sha256_stream(file: BinaryIO, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    while chunk := file.read(chunk_size):
+        digest.update(chunk)
+    return digest.hexdigest()

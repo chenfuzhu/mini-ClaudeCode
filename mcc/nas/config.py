@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from mcc.nas.security import ensure_private_directory, ensure_private_file
 
 WORKSPACE_DIRS = (
     "00_raw_import",
@@ -34,6 +35,9 @@ class NasConfig:
     raw_import_dir: str = "00_raw_import"
     inventory_db: Path | None = None
     reports_dir: Path | None = None
+    max_scan_error_rate: float = 0.01
+    max_fingerprint_error_rate: float = 0.0
+    max_text_extract_error_rate: float = 0.05
 
     @classmethod
     def from_workspace(
@@ -42,6 +46,9 @@ class NasConfig:
         raw_import_dir: str = "00_raw_import",
         inventory_db: str | Path | None = None,
         reports_dir: str | Path | None = None,
+        max_scan_error_rate: float = 0.01,
+        max_fingerprint_error_rate: float = 0.0,
+        max_text_extract_error_rate: float = 0.05,
     ) -> "NasConfig":
         workspace_path = Path(workspace).expanduser().resolve()
         db_path = (
@@ -60,6 +67,9 @@ class NasConfig:
             raw_import_dir=raw_import_dir,
             inventory_db=db_path,
             reports_dir=report_path,
+            max_scan_error_rate=max_scan_error_rate,
+            max_fingerprint_error_rate=max_fingerprint_error_rate,
+            max_text_extract_error_rate=max_text_extract_error_rate,
         )
 
     @property
@@ -97,14 +107,22 @@ class NasConfig:
         return self.reports_dir
 
     def ensure_workspace_dirs(self) -> None:
-        self.workspace.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(self.workspace, enforce_existing=False)
         for dirname in WORKSPACE_DIRS:
-            (self.workspace / dirname).mkdir(parents=True, exist_ok=True)
+            path = self.workspace / dirname
+            ensure_private_directory(
+                path,
+                enforce_existing=dirname not in {
+                    self.raw_import_dir,
+                    "10_managed_library",
+                },
+            )
 
     def ensure_output_dirs(self) -> None:
-        self.inventory_dir.mkdir(parents=True, exist_ok=True)
-        self.analysis_dir.mkdir(parents=True, exist_ok=True)
-        self.output_reports_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(self.inventory_dir)
+        ensure_private_directory(self.analysis_dir)
+        ensure_private_directory(self.output_reports_dir)
+        ensure_private_file(self.db_path)
 
     def resolve_inside_workspace(self, path: str | Path) -> Path:
         candidate = Path(path).expanduser()
@@ -129,4 +147,3 @@ def is_parseable_extension(suffix: str) -> bool:
 
 def is_legacy_office_extension(suffix: str) -> bool:
     return suffix.lower() in LEGACY_OFFICE_EXTENSIONS
-

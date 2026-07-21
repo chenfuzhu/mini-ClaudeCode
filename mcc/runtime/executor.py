@@ -10,7 +10,6 @@ from mcc.runtime.permissions import (
 from mcc.runtime.types import ToolCall, ToolResult
 from mcc.tools.registry import ToolRegistry
 
-
 ApprovalHandler = Callable[[ToolCall], bool]
 
 

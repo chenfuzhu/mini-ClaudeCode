@@ -3,6 +3,7 @@ from rich.console import Console
 
 from mcc.models.providers import qwen37_plus_adapter
 from mcc.nas.config import NasConfig
+from mcc.nas.db import connect, verify_audit_chain
 from mcc.nas.duplicates import detect_duplicates
 from mcc.nas.fingerprint import fingerprint_scan
 from mcc.nas.governance import (
@@ -16,7 +17,7 @@ from mcc.nas.reports import generate_reports
 from mcc.nas.scanner import scan_workspace
 from mcc.nas.search import search_documents
 from mcc.nas.text_extract import extract_text_for_scan
-
+from mcc.nas.versioned_plans import verify_plan_review_chain
 
 nas_app = typer.Typer(
     help="Linux NAS document governance commands.",
@@ -28,10 +29,16 @@ console = Console()
 def build_config(
     workspace: str,
     raw_import_dir: str = "00_raw_import",
+    max_scan_error_rate: float = 0.01,
+    max_fingerprint_error_rate: float = 0.0,
+    max_text_extract_error_rate: float = 0.05,
 ) -> NasConfig:
     return NasConfig.from_workspace(
         workspace=workspace,
         raw_import_dir=raw_import_dir,
+        max_scan_error_rate=max_scan_error_rate,
+        max_fingerprint_error_rate=max_fingerprint_error_rate,
+        max_text_extract_error_rate=max_text_extract_error_rate,
     )
 
 
@@ -70,6 +77,8 @@ def scan_cmd(
         f"run={summary.scan_run_id} files={summary.files_scanned} "
         f"errors={summary.errors}"
     )
+    if summary.errors:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("fingerprint")
@@ -85,6 +94,8 @@ def fingerprint_cmd(
         f"run={summary.scan_run_id} processed={summary.processed} "
         f"errors={summary.errors}"
     )
+    if summary.errors:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("extract-text")
@@ -100,6 +111,8 @@ def extract_text_cmd(
         f"run={summary.scan_run_id} processed={summary.processed} "
         f"unsupported={summary.unsupported} errors={summary.errors}"
     )
+    if summary.errors:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("detect-duplicates")
@@ -143,10 +156,25 @@ def generate_plan_cmd(
     no_llm_cache: bool = typer.Option(
         False,
         "--no-llm-cache",
-        help="Disable SQLite cache for LLM classification results.",
+        help="Bypass cache reads and refresh stored LLM classifications.",
+    ),
+    allow_external_llm: bool = typer.Option(
+        False,
+        "--allow-external-llm",
+        help="Confirm that redacted document metadata may be sent externally.",
+    ),
+    allow_restricted_llm: bool = typer.Option(
+        False,
+        "--allow-restricted-llm",
+        help="Also allow restricted documents to be sent after redaction.",
     ),
 ) -> None:
     """Generate dry-run naming and migration proposals."""
+    validate_llm_consent(
+        use_llm=use_llm,
+        allow_external_llm=allow_external_llm,
+        allow_restricted_llm=allow_restricted_llm,
+    )
     summary = generate_migration_plan(
         build_config(workspace, raw_import_dir),
         scan_run_id,
@@ -154,12 +182,22 @@ def generate_plan_cmd(
         llm_batch_size=llm_batch_size,
         llm_max_files=llm_max_files,
         use_llm_cache=not no_llm_cache,
+        allow_external_llm=allow_external_llm,
+        allow_restricted_llm=allow_restricted_llm,
     )
     console.print(
         f"[green]Plan generated[/green] "
         f"run={summary.scan_run_id} proposals={summary.proposals} "
-        f"needs_review={summary.needs_review}"
+        f"needs_review={summary.needs_review} "
+        f"plan={summary.plan_id} version={summary.plan_version}"
     )
+    if not summary.quality_gate.passed:
+        console.print(
+            "[bold red]Quality gate blocked apply:[/bold red] "
+            + "; ".join(summary.quality_gate.failure_messages)
+        )
+    if not summary.quality_gate.passed or summary.llm_failures:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("report")
@@ -200,16 +238,57 @@ def analyze_cmd(
     no_llm_cache: bool = typer.Option(
         False,
         "--no-llm-cache",
-        help="Disable SQLite cache for LLM classification results.",
+        help="Bypass cache reads and refresh stored LLM classifications.",
+    ),
+    allow_external_llm: bool = typer.Option(
+        False,
+        "--allow-external-llm",
+        help="Confirm that redacted document metadata may be sent externally.",
+    ),
+    allow_restricted_llm: bool = typer.Option(
+        False,
+        "--allow-restricted-llm",
+        help="Also allow restricted documents to be sent after redaction.",
+    ),
+    max_scan_error_rate: float = typer.Option(
+        0.01,
+        "--max-scan-error-rate",
+        min=0.0,
+        max=1.0,
+    ),
+    max_fingerprint_error_rate: float = typer.Option(
+        0.0,
+        "--max-fingerprint-error-rate",
+        min=0.0,
+        max=1.0,
+    ),
+    max_text_extract_error_rate: float = typer.Option(
+        0.05,
+        "--max-text-extract-error-rate",
+        min=0.0,
+        max=1.0,
     ),
 ) -> None:
     """Run the full read-only Phase 1 pipeline."""
+    validate_llm_consent(
+        use_llm=use_llm,
+        allow_external_llm=allow_external_llm,
+        allow_restricted_llm=allow_restricted_llm,
+    )
     summary = analyze_workspace(
-        build_config(workspace, raw_import_dir),
+        build_config(
+            workspace,
+            raw_import_dir,
+            max_scan_error_rate=max_scan_error_rate,
+            max_fingerprint_error_rate=max_fingerprint_error_rate,
+            max_text_extract_error_rate=max_text_extract_error_rate,
+        ),
         model=qwen37_plus_adapter() if use_llm else None,
         llm_batch_size=llm_batch_size,
         llm_max_files=llm_max_files,
         use_llm_cache=not no_llm_cache,
+        allow_external_llm=allow_external_llm,
+        allow_restricted_llm=allow_restricted_llm,
     )
     console.print(
         f"[green]Analysis complete[/green] "
@@ -218,6 +297,13 @@ def analyze_cmd(
     )
     for path in summary.report_paths:
         console.print(path)
+    if not summary.quality_gate.passed:
+        console.print(
+            "[bold red]Quality gate blocked apply:[/bold red] "
+            + "; ".join(summary.quality_gate.failure_messages)
+        )
+    if not summary.quality_gate.passed or summary.plan.llm_failures:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("approve-plan")
@@ -229,23 +315,35 @@ def approve_plan_cmd(
         help="Reviewed migration plan CSV inside the workspace.",
     ),
     scan_run_id: int | None = typer.Option(None, "--scan-run-id"),
+    reviewer: str = typer.Option(
+        ...,
+        "--reviewer",
+        help="Human reviewer identity recorded in the append-only review log.",
+    ),
 ) -> None:
     """Import human-reviewed proposal statuses from CSV."""
     summary = approve_plan_from_csv(
         config=build_config(workspace),
         plan_csv=plan_csv,
         scan_run_id=scan_run_id,
+        reviewer=reviewer,
     )
     console.print(
         f"[green]Plan approvals imported[/green] "
         f"run={summary.scan_run_id} updated={summary.updated} "
-        f"skipped={summary.skipped}"
+        f"skipped={summary.skipped} plan={summary.plan_id} "
+        f"version={summary.plan_version}"
     )
+    for error in summary.errors:
+        console.print(f"[yellow]{error}[/yellow]")
+    if summary.skipped:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("execute-plan")
 def execute_plan_cmd(
     workspace: str = typer.Option(..., "--workspace", "-w"),
+    raw_import_dir: str = RAW_IMPORT_OPTION,
     apply_changes: bool = typer.Option(
         False,
         "--apply",
@@ -255,17 +353,20 @@ def execute_plan_cmd(
 ) -> None:
     """Dry-run approved proposals, or copy them with explicit --apply."""
     summary = execute_plan(
-        config=build_config(workspace),
+        config=build_config(workspace, raw_import_dir),
         apply=apply_changes,
         scan_run_id=scan_run_id,
     )
     console.print(
         f"[green]Plan execution complete[/green] "
         f"execution={summary.execution_id} mode={summary.mode} "
-        f"processed={summary.processed} failed={summary.failed}"
+        f"processed={summary.processed} failed={summary.failed} "
+        f"plan={summary.plan_id} version={summary.plan_version}"
     )
     console.print(summary.report_path)
     console.print(summary.backup_manifest_path)
+    if summary.failed:
+        raise typer.Exit(code=2)
 
 
 @nas_app.command("rollback-plan")
@@ -291,6 +392,11 @@ def search_cmd(
     workspace: str = typer.Option(..., "--workspace", "-w"),
     limit: int = typer.Option(10, "--limit", min=1, max=50),
     scan_run_id: int | None = typer.Option(None, "--scan-run-id"),
+    include_restricted: bool = typer.Option(
+        False,
+        "--include-restricted",
+        help="Include restricted documents in local search results.",
+    ),
 ) -> None:
     """Search the local SQLite inventory and extracted summaries."""
     results = search_documents(
@@ -298,6 +404,7 @@ def search_cmd(
         query=query,
         limit=limit,
         scan_run_id=scan_run_id,
+        include_restricted=include_restricted,
     )
     for result in results:
         console.print(
@@ -308,3 +415,46 @@ def search_cmd(
             console.print(f"[dim]target:[/dim] {result.target_path}")
         if result.summary:
             console.print(result.summary)
+
+
+@nas_app.command("verify-audit")
+def verify_audit_cmd(
+    workspace: str = typer.Option(..., "--workspace", "-w"),
+) -> None:
+    """Verify the tamper-evident SQLite audit chain."""
+    config = build_config(workspace)
+    with connect(config.db_path) as connection:
+        audit_valid, invalid_audit_ids = verify_audit_chain(connection)
+        review_valid, invalid_review_ids = verify_plan_review_chain(connection)
+    if audit_valid and review_valid:
+        console.print("[green]Audit and plan review chains verified[/green]")
+        return
+    if not audit_valid:
+        console.print(
+            "[bold red]Audit chain verification failed:[/bold red] "
+            f"{invalid_audit_ids}"
+        )
+    if not review_valid:
+        console.print(
+            "[bold red]Plan review chain verification failed:[/bold red] "
+            f"{invalid_review_ids}"
+        )
+    raise typer.Exit(code=1)
+
+
+def validate_llm_consent(
+    *,
+    use_llm: bool,
+    allow_external_llm: bool,
+    allow_restricted_llm: bool,
+) -> None:
+    if use_llm and not allow_external_llm:
+        raise typer.BadParameter(
+            "--use-llm 会向外部模型发送脱敏元数据；"
+            "请审阅数据政策后显式增加 --allow-external-llm。"
+        )
+    if allow_restricted_llm and not (use_llm and allow_external_llm):
+        raise typer.BadParameter(
+            "--allow-restricted-llm 必须与 --use-llm "
+            "和 --allow-external-llm 一起使用。"
+        )

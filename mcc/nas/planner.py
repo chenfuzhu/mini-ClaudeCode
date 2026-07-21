@@ -4,20 +4,23 @@ from datetime import datetime, timezone
 from typing import Any
 
 from mcc.models.base import ModelAdapter
+from mcc.nas.config import NasConfig
+from mcc.nas.db import connect, fetch_files, latest_scan_run_id, log_audit, utc_now
 from mcc.nas.llm_planner import (
     PROMPT_VERSION,
     LlmClassification,
     LlmContextItem,
-    classification_from_payload,
     build_llm_context,
+    classification_from_payload,
     classify_batch_with_llm,
     llm_cache_key,
     llm_classification_to_json,
     model_identity,
 )
-from mcc.nas.config import NasConfig
-from mcc.nas.db import connect, fetch_files, latest_scan_run_id, log_audit, utc_now
-
+from mcc.nas.locking import workspace_locked
+from mcc.nas.quality import QualityGateResult, evaluate_quality_gate
+from mcc.nas.search import rebuild_search_index
+from mcc.nas.versioned_plans import create_plan_snapshot, review_actor
 
 DOC_TYPE_KEYWORDS = (
     ("合同", "contracts"),
@@ -36,18 +39,24 @@ DOC_TYPE_KEYWORDS = (
     ("总结", "reports"),
 )
 
+RULES_PLAN_VERSION = "nas-rules-classification-v2"
+
 
 @dataclass(frozen=True)
 class PlanSummary:
     scan_run_id: int
     proposals: int
     needs_review: int
+    quality_gate: QualityGateResult
+    plan_id: str = ""
+    plan_version: int = 0
     llm_requests: int = 0
     llm_cache_hits: int = 0
     llm_failures: int = 0
     llm_skipped: int = 0
 
 
+@workspace_locked("generate-plan")
 def generate_migration_plan(
     config: NasConfig,
     scan_run_id: int | None = None,
@@ -55,13 +64,48 @@ def generate_migration_plan(
     llm_batch_size: int = 8,
     llm_max_files: int | None = None,
     use_llm_cache: bool = True,
+    allow_external_llm: bool = False,
+    allow_restricted_llm: bool = False,
 ) -> PlanSummary:
+    validate_external_llm_authorization(
+        model=model,
+        allow_external_llm=allow_external_llm,
+        allow_restricted_llm=allow_restricted_llm,
+    )
     config.ensure_output_dirs()
     with connect(config.db_path) as connection:
         resolved_scan_run_id = scan_run_id or latest_scan_run_id(connection)
         files = fetch_files(connection, resolved_scan_run_id)
+        quality_gate = evaluate_quality_gate(
+            connection,
+            config,
+            resolved_scan_run_id,
+        )
+        log_audit(
+            connection=connection,
+            command="quality-gate",
+            args={"scan_run_id": resolved_scan_run_id},
+            status="success" if quality_gate.passed else "blocked",
+            processed_count=len(quality_gate.checks),
+            failed_count=len(quality_gate.failure_messages),
+            message=(
+                "治理质量门禁通过。"
+                if quality_gate.passed
+                else "治理质量门禁未通过，禁止 apply。"
+            ),
+        )
         file_duplicate_types = duplicate_types_by_file(connection, resolved_scan_run_id)
         text_extracts = text_extracts_by_file(connection, resolved_scan_run_id)
+        llm_consent_event_id = (
+            record_llm_consent(
+                connection,
+                scan_run_id=resolved_scan_run_id,
+                model=model,
+                allow_restricted_llm=allow_restricted_llm,
+            )
+            if model is not None
+            else None
+        )
         llm_results = resolve_llm_classifications(
             connection=connection,
             files=files,
@@ -71,6 +115,7 @@ def generate_migration_plan(
             batch_size=llm_batch_size,
             max_files=llm_max_files,
             use_cache=use_llm_cache,
+            allow_restricted=allow_restricted_llm,
         )
         proposals = 0
         needs_review = 0
@@ -82,8 +127,9 @@ def generate_migration_plan(
                 llm_result=llm_results.classifications.get(int(file_row["id"])),
                 llm_error=llm_results.errors.get(int(file_row["id"])),
                 llm_skipped=llm_results.skipped.get(int(file_row["id"])),
+                text_extract=text_extracts.get(int(file_row["id"])),
             )
-            confidence = classification["confidence"]
+            confidence = float(classification["confidence"])
             review = (
                 bool(classification.get("needs_review", False))
                 or bool(classification.get("llm_error"))
@@ -95,11 +141,14 @@ def generate_migration_plan(
                 needs_review += 1
 
             suggested_filename = build_suggested_filename(file_row, classification)
+            owner = str(classification["owner"])
+            doc_type = str(classification["doc_type"])
+            year = str(classification["year"])
             target_path = (
                 config.managed_library_dir
-                / classification["owner"]
-                / classification["doc_type"]
-                / classification["year"]
+                / owner
+                / doc_type
+                / year
                 / suggested_filename
             )
 
@@ -173,6 +222,21 @@ def generate_migration_plan(
             proposals += 1
 
         connection.commit()
+        rebuild_search_index(connection, resolved_scan_run_id)
+        snapshot = create_plan_snapshot(
+            connection,
+            scan_run_id=resolved_scan_run_id,
+            model_identity=(
+                model_identity(model)
+                if model is not None
+                else "rules-only"
+            ),
+            prompt_version=(
+                PROMPT_VERSION
+                if model is not None
+                else RULES_PLAN_VERSION
+            ),
+        )
         log_audit(
             connection=connection,
             command="generate-plan",
@@ -183,6 +247,12 @@ def generate_migration_plan(
                 "llm_batch_size": llm_batch_size,
                 "llm_max_files": llm_max_files,
                 "use_llm_cache": use_llm_cache,
+                "allow_external_llm": allow_external_llm,
+                "allow_restricted_llm": allow_restricted_llm,
+                "llm_consent_event_id": llm_consent_event_id,
+                "plan_id": snapshot.plan_id,
+                "plan_version": snapshot.plan_version,
+                "quality_gate_passed": quality_gate.passed,
             },
             status="success",
             processed_count=proposals,
@@ -201,11 +271,79 @@ def generate_migration_plan(
         scan_run_id=resolved_scan_run_id,
         proposals=proposals,
         needs_review=needs_review,
+        quality_gate=quality_gate,
+        plan_id=snapshot.plan_id,
+        plan_version=snapshot.plan_version,
         llm_requests=llm_results.requests,
         llm_cache_hits=llm_results.cache_hits,
         llm_failures=llm_results.failures,
         llm_skipped=llm_results.skipped_count,
     )
+
+
+def validate_external_llm_authorization(
+    *,
+    model: ModelAdapter | None,
+    allow_external_llm: bool,
+    allow_restricted_llm: bool,
+) -> None:
+    if model is not None and not allow_external_llm:
+        raise PermissionError(
+            "调用外部 LLM 必须在核心 API 显式设置 allow_external_llm=True。"
+        )
+    if allow_restricted_llm and (model is None or not allow_external_llm):
+        raise PermissionError(
+            "allow_restricted_llm 需要外部模型及 allow_external_llm=True。"
+        )
+
+
+def record_llm_consent(
+    connection,
+    *,
+    scan_run_id: int,
+    model: ModelAdapter,
+    allow_restricted_llm: bool,
+) -> int:
+    eligible = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM files f
+        LEFT JOIN document_security ds ON ds.file_id = f.id
+        WHERE f.scan_run_id = ?
+          AND (
+              ?
+              OR COALESCE(ds.sensitivity_level, 'internal') != 'restricted'
+          )
+        """,
+        (scan_run_id, 1 if allow_restricted_llm else 0),
+    ).fetchone()
+    cursor = connection.execute(
+        """
+        INSERT INTO llm_consent_events (
+            scan_run_id,
+            created_at,
+            actor,
+            model_identity,
+            prompt_version,
+            allow_restricted,
+            eligible_file_count,
+            redacted_metadata_only
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        """,
+        (
+            scan_run_id,
+            utc_now(),
+            review_actor(),
+            model_identity(model),
+            PROMPT_VERSION,
+            1 if allow_restricted_llm else 0,
+            int(eligible[0]) if eligible else 0,
+        ),
+    )
+    if cursor.lastrowid is None:
+        raise RuntimeError("记录外部 LLM 授权事件失败")
+    connection.commit()
+    return int(cursor.lastrowid)
 
 
 @dataclass(frozen=True)
@@ -234,6 +372,7 @@ def resolve_llm_classifications(
     batch_size: int,
     max_files: int | None,
     use_cache: bool,
+    allow_restricted: bool = False,
 ) -> LlmResolution:
     if model is None:
         return LlmResolution(
@@ -258,6 +397,13 @@ def resolve_llm_classifications(
             duplicate_type=file_duplicate_types.get(file_id),
         )
         cache_key = llm_cache_key(resolved_model_identity, context)
+
+        if (
+            context.get("sensitivity_level") == "restricted"
+            and not allow_restricted
+        ):
+            skipped[file_id] = "高敏文档默认禁止外发到 LLM。"
+            continue
 
         if use_cache:
             cached = read_cached_classification(connection, cache_key)
@@ -417,8 +563,9 @@ def classify_file_with_optional_llm(
     llm_result: LlmClassification | None,
     llm_error: str | None,
     llm_skipped: str | None,
+    text_extract: dict[str, Any] | None = None,
 ) -> dict[str, str | float | bool]:
-    fallback = classify_file(file_row)
+    fallback = classify_file(file_row, text_extract=text_extract)
     if llm_result is not None:
         return llm_classification_to_dict(llm_result)
 
@@ -454,22 +601,33 @@ def llm_classification_to_dict(
     }
 
 
-def classify_file(file_row) -> dict[str, str | float]:
+def classify_file(
+    file_row,
+    text_extract: dict[str, Any] | None = None,
+) -> dict[str, str | float]:
     relative_path = str(file_row["relative_path"])
     path_parts = relative_path.split("/")
     stem = str(file_row["stem"])
-    combined = f"{relative_path} {stem}".lower()
+    summary = str((text_extract or {}).get("summary", ""))
+    keywords = str((text_extract or {}).get("keywords", ""))
+    path_text = f"{relative_path} {stem}".lower()
+    content_text = f"{summary} {keywords}".lower()
 
-    owner = sanitize_component(path_parts[0]) if len(path_parts) > 1 else "unassigned"
+    owner = infer_owner(path_parts)
     doc_type = "general"
     reason_parts = []
-    confidence = 0.55
+    confidence = 0.45
 
     for keyword, candidate in DOC_TYPE_KEYWORDS:
-        if keyword in combined:
+        if keyword in path_text:
             doc_type = candidate
-            confidence += 0.15
+            confidence += 0.2
             reason_parts.append(f"命中文档类型关键词: {keyword}")
+            break
+        if keyword in content_text:
+            doc_type = candidate
+            confidence += 0.18
+            reason_parts.append(f"摘要或关键词命中文档类型: {keyword}")
             break
 
     if owner != "unassigned":
@@ -477,7 +635,12 @@ def classify_file(file_row) -> dict[str, str | float]:
         reason_parts.append("使用原始路径第一层作为归属候选。")
 
     topic = sanitize_component(extract_topic(stem))
-    year = extract_year(relative_path) or datetime.fromtimestamp(
+    if is_generic_topic(topic) and keywords:
+        topic = sanitize_component("-".join(keywords.split(", ")[:3]))
+        reason_parts.append("通用文件名已用内容关键词补充主题。")
+
+    date_source = f"{relative_path} {summary[:200]}"
+    year = extract_year(date_source) or datetime.fromtimestamp(
         float(file_row["mtime"]),
         tz=timezone.utc,
     ).strftime("%Y")
@@ -489,9 +652,10 @@ def classify_file(file_row) -> dict[str, str | float]:
         "owner": owner,
         "doc_type": doc_type,
         "year": year,
-        "document_date": extract_document_date(relative_path),
+        "document_date": extract_document_date(date_source),
         "topic": topic,
-        "confidence": min(confidence, 0.9),
+        "version": extract_version(stem),
+        "confidence": min(confidence, 0.85),
         "reason": " ".join(reason_parts) or "基于路径、文件名和修改时间生成初始建议。",
     }
 
@@ -504,8 +668,9 @@ def build_suggested_filename(file_row, classification: dict[str, str | float]) -
     owner = str(classification["owner"])
     doc_type = str(classification["doc_type"])
     topic = str(classification["topic"])
+    version = str(classification.get("version") or "v1")
     suffix = str(file_row["suffix"])
-    return f"{date}__{owner}__{doc_type}__{topic}__v1{suffix}"
+    return f"{date}__{owner}__{doc_type}__{topic}__{version}{suffix}"
 
 
 def extract_topic(stem: str) -> str:
@@ -513,6 +678,42 @@ def extract_topic(stem: str) -> str:
     text = re.sub(r"(?i)(copy|副本|复件|最终版|最新版)", "", text)
     text = re.sub(r"[-.]{2,}", "-", text).strip("-. ")
     return text[:60] or "untitled"
+
+
+def infer_owner(path_parts: list[str]) -> str:
+    generic_parts = {
+        "desktop",
+        "documents",
+        "downloads",
+        "upload",
+        "uploads",
+        "新建文件夹",
+        "原始资料",
+        "原文件",
+    }
+    for part in path_parts[:-1]:
+        candidate = sanitize_component(part)
+        if candidate.lower() not in generic_parts:
+            return candidate
+    return "unassigned"
+
+
+def is_generic_topic(topic: str) -> bool:
+    lowered = topic.lower()
+    return any(
+        marker in lowered
+        for marker in ("untitled", "未命名", "新建文本文档", "document", "file")
+    )
+
+
+def extract_version(stem: str) -> str:
+    match = re.search(r"(?i)(?:^|[\s_.-])(v\d+(?:\.\d+)*)(?:$|[\s_.-])", stem)
+    if match:
+        return match.group(1).lower()
+    chinese = re.search(r"第\s*(\d+)\s*版", stem)
+    if chinese:
+        return f"v{chinese.group(1)}"
+    return "v1"
 
 
 def extract_year(text: str) -> str | None:

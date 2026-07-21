@@ -5,14 +5,15 @@ from pydantic import BaseModel
 
 from mcc.tools.list_files import list_files
 from mcc.tools.read_file import read_file
-from mcc.tools.shell import run_shell
 from mcc.tools.schemas import (
     ListFilesArgs,
     ReadFileArgs,
     ShellArgs,
     WriteFileArgs,
 )
+from mcc.tools.shell import run_shell
 from mcc.tools.write_file import write_file
+
 
 @dataclass
 class ToolDefinition:
@@ -80,7 +81,13 @@ class ToolRegistry:
         ]
 
 
-def create_default_registry() -> ToolRegistry:
+def create_default_registry(*, include_shell: bool = False) -> ToolRegistry:
+    """Create the model-facing registry.
+
+    Generic shell access is deliberately excluded by default. Human operators
+    may still use the explicit ``mcc shell`` command, but a future agent loop
+    must opt in and provide an OS-level sandbox before exposing it to a model.
+    """
     registry = ToolRegistry()
 
     registry.register(
@@ -97,15 +104,15 @@ def create_default_registry() -> ToolRegistry:
         args_model=ListFilesArgs,
     )
 
-    registry.register(
-        name="shell",
-        description=(
-            "Run a shell command with timeout "
-            "and basic dangerous-command blocking."
-        ),
-        func=run_shell,
-        args_model=ShellArgs,
-    )
+    if include_shell:
+        registry.register(
+            name="shell",
+            description=(
+                "Run a human-approved shell command. This is not a sandbox."
+            ),
+            func=run_shell,
+            args_model=ShellArgs,
+        )
 
     registry.register(
         name="write_file",

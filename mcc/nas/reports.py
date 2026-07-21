@@ -6,6 +6,14 @@ from pathlib import Path
 
 from mcc.nas.config import NasConfig
 from mcc.nas.db import connect, latest_scan_run_id, log_audit
+from mcc.nas.locking import workspace_locked
+from mcc.nas.quality import (
+    QualityGateResult,
+    evaluate_quality_gate,
+    write_quality_reports,
+)
+from mcc.nas.security import ensure_private_file, sanitize_csv_cell
+from mcc.nas.versioned_plans import latest_plan
 
 
 @dataclass(frozen=True)
@@ -14,13 +22,25 @@ class ReportSummary:
     report_paths: list[Path]
 
 
+@workspace_locked("report")
 def generate_reports(
     config: NasConfig,
     scan_run_id: int | None = None,
+    quality_gate: QualityGateResult | None = None,
 ) -> ReportSummary:
     config.ensure_output_dirs()
     with connect(config.db_path) as connection:
         resolved_scan_run_id = scan_run_id or latest_scan_run_id(connection)
+        if quality_gate is not None and quality_gate.scan_run_id != resolved_scan_run_id:
+            raise ValueError(
+                "质量门禁结果与报告的 scan_run_id 不一致: "
+                f"{quality_gate.scan_run_id} != {resolved_scan_run_id}"
+            )
+        resolved_quality_gate = quality_gate or evaluate_quality_gate(
+            connection,
+            config,
+            resolved_scan_run_id,
+        )
         report_paths = [
             write_inventory_summary(connection, config, resolved_scan_run_id),
             write_duplicates_csv(connection, config, resolved_scan_run_id),
@@ -32,7 +52,24 @@ def generate_reports(
             write_governance_evaluation(connection, config, resolved_scan_run_id),
             write_quality_signals_csv(connection, config, resolved_scan_run_id),
             write_governance_metrics_json(connection, config, resolved_scan_run_id),
+            write_data_security_summary(connection, config, resolved_scan_run_id),
+            write_sensitive_documents_csv(connection, config, resolved_scan_run_id),
+            *write_quality_reports(connection, config, resolved_quality_gate),
         ]
+        connection.execute(
+            """
+            UPDATE scan_runs
+            SET report_paths_json = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(
+                    [str(path) for path in report_paths],
+                    ensure_ascii=False,
+                ),
+                resolved_scan_run_id,
+            ),
+        )
         log_audit(
             connection=connection,
             command="report",
@@ -95,6 +132,7 @@ def write_inventory_summary(connection, config: NasConfig, scan_run_id: int) -> 
         lines.append(f"- `{suffix}`: {count}")
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_private_file(path)
     return path
 
 
@@ -107,6 +145,7 @@ def write_duplicates_csv(connection, config: NasConfig, scan_run_id: int) -> Pat
             dg.confidence,
             dg.group_key,
             dg.reason,
+            dgm.role,
             f.relative_path,
             f.size_bytes,
             fh.hexdigest AS sha256
@@ -127,6 +166,7 @@ def write_duplicates_csv(connection, config: NasConfig, scan_run_id: int) -> Pat
             "confidence",
             "group_key",
             "reason",
+            "role",
             "relative_path",
             "size_bytes",
             "sha256",
@@ -210,6 +250,7 @@ def write_taxonomy_proposal(connection, config: NasConfig, scan_run_id: int) -> 
         lines.append(f"- {row['suggested_doc_type']}: {row['count']}")
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_private_file(path)
     return path
 
 
@@ -239,43 +280,68 @@ def write_naming_rules_proposal(config: NasConfig) -> Path:
         "- 正式执行前需要检查路径冲突和权限风险。",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_private_file(path)
     return path
 
 
 def write_migration_plan_csv(connection, config: NasConfig, scan_run_id: int) -> Path:
     path = config.output_reports_dir / "migration_plan.csv"
+    plan = latest_plan(connection, scan_run_id)
+    if plan is None:
+        raise RuntimeError(
+            f"扫描 {scan_run_id} 尚无版本化计划，请先运行 generate-plan。"
+        )
     rows = connection.execute(
         """
         SELECT
-            f.relative_path,
-            mp.source_path,
-            mp.target_path,
-            mp.suggested_filename,
-            mp.status,
-            mp.confidence,
-            mp.needs_review,
-            mp.reason
-        FROM migration_proposals mp
-        JOIN files f ON f.id = mp.file_id
-        WHERE f.scan_run_id = ?
-        ORDER BY f.relative_path
+            gp.plan_id,
+            gp.plan_version,
+            gpi.id AS plan_item_id,
+            gpi.row_version,
+            gpi.relative_path,
+            gpi.source_path,
+            gpi.source_sha256,
+            gpi.target_path,
+            gpi.suggested_filename,
+            gpi.status,
+            gpi.confidence,
+            gpi.needs_review,
+            gpi.reason,
+            COALESCE(gpi.reviewer, '') AS reviewer,
+            COALESCE(gpi.review_comment, '') AS review_comment,
+            COALESCE(gpi.reviewed_at, '') AS reviewed_at
+        FROM governance_plan_items gpi
+        JOIN governance_plans gp ON gp.plan_id = gpi.plan_id
+        WHERE gpi.plan_id = ?
+        ORDER BY gpi.relative_path
         """,
-        (scan_run_id,),
+        (str(plan["plan_id"]),),
     ).fetchall()
-    write_csv(
-        path,
-        [
-            "relative_path",
-            "source_path",
-            "target_path",
-            "suggested_filename",
-            "status",
-            "confidence",
-            "needs_review",
-            "reason",
-        ],
-        rows,
+    fieldnames = [
+        "plan_id",
+        "plan_version",
+        "plan_item_id",
+        "row_version",
+        "relative_path",
+        "source_path",
+        "source_sha256",
+        "target_path",
+        "suggested_filename",
+        "status",
+        "confidence",
+        "needs_review",
+        "reason",
+        "reviewer",
+        "review_comment",
+        "reviewed_at",
+    ]
+    write_csv(path, fieldnames, rows)
+    archive_path = (
+        config.output_reports_dir
+        / f"migration_plan__{plan['plan_id']}.csv"
     )
+    if not archive_path.exists():
+        write_csv(archive_path, fieldnames, rows)
     return path
 
 
@@ -313,6 +379,7 @@ def write_analysis_summary_json(connection, config: NasConfig, scan_run_id: int)
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    ensure_private_file(path)
     return path
 
 
@@ -367,6 +434,7 @@ def write_governance_evaluation(
     )
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_private_file(path)
     return path
 
 
@@ -388,7 +456,14 @@ def write_quality_signals_csv(connection, config: NasConfig, scan_run_id: int) -
             ],
         )
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(
+            {
+                field: sanitize_csv_cell(row.get(field))
+                for field in writer.fieldnames
+            }
+            for row in rows
+        )
+    ensure_private_file(path)
     return path
 
 
@@ -402,6 +477,95 @@ def write_governance_metrics_json(
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
+    )
+    ensure_private_file(path)
+    return path
+
+
+def write_data_security_summary(
+    connection,
+    config: NasConfig,
+    scan_run_id: int,
+) -> Path:
+    path = config.output_reports_dir / "data_security_summary.json"
+    rows = connection.execute(
+        """
+        SELECT ds.sensitivity_level, COUNT(*) AS count,
+               COALESCE(SUM(ds.redaction_count), 0) AS redactions
+        FROM document_security ds
+        JOIN files f ON f.id = ds.file_id
+        WHERE f.scan_run_id = ?
+        GROUP BY ds.sensitivity_level
+        ORDER BY ds.sensitivity_level
+        """,
+        (scan_run_id,),
+    ).fetchall()
+    consent = connection.execute(
+        """
+        SELECT id, created_at, actor, model_identity, prompt_version,
+               allow_restricted, eligible_file_count, redacted_metadata_only
+        FROM llm_consent_events
+        WHERE scan_run_id = ?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (scan_run_id,),
+    ).fetchone()
+    consent_count = int(connection.execute(
+        "SELECT COUNT(*) FROM llm_consent_events WHERE scan_run_id = ?",
+        (scan_run_id,),
+    ).fetchone()[0])
+    payload = {
+        "scan_run_id": scan_run_id,
+        "sensitivity_counts": {
+            str(row["sensitivity_level"]): int(row["count"])
+            for row in rows
+        },
+        "redaction_count": sum(int(row["redactions"]) for row in rows),
+        "external_llm_default": "deny_restricted",
+        "external_llm_consent_event_count": consent_count,
+        "latest_external_llm_consent": dict(consent) if consent else None,
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    ensure_private_file(path)
+    return path
+
+
+def write_sensitive_documents_csv(
+    connection,
+    config: NasConfig,
+    scan_run_id: int,
+) -> Path:
+    path = config.output_reports_dir / "sensitive_documents.csv"
+    rows = connection.execute(
+        """
+        SELECT
+            f.relative_path,
+            ds.sensitivity_level,
+            ds.redaction_count,
+            ds.redaction_categories_json,
+            ds.external_llm_allowed AS persistent_external_llm_allowlist
+        FROM document_security ds
+        JOIN files f ON f.id = ds.file_id
+        WHERE f.scan_run_id = ?
+          AND ds.sensitivity_level IN ('confidential', 'restricted')
+        ORDER BY f.relative_path
+        """,
+        (scan_run_id,),
+    ).fetchall()
+    write_csv(
+        path,
+        [
+            "relative_path",
+            "sensitivity_level",
+            "redaction_count",
+            "redaction_categories_json",
+            "persistent_external_llm_allowlist",
+        ],
+        rows,
     )
     return path
 
@@ -464,7 +628,7 @@ def collect_governance_metrics(connection, scan_run_id: int) -> dict:
         for signal in signals:
             quality_signal_counts[signal] += 1
 
-    latest_llm = latest_llm_audit_metrics(connection)
+    latest_llm = latest_llm_audit_metrics(connection, scan_run_id)
     llm_cache_success_count = scalar_int(
         connection,
         """
@@ -614,16 +778,21 @@ def ordered_counter_dict(counter: Counter, order: list[str]) -> dict[str, int]:
     }
 
 
-def latest_llm_audit_metrics(connection) -> dict[str, int]:
+def latest_llm_audit_metrics(
+    connection,
+    scan_run_id: int,
+) -> dict[str, int]:
     row = connection.execute(
         """
         SELECT message
         FROM audit_logs
         WHERE command = 'generate-plan'
           AND message LIKE '%LLM%'
+          AND CAST(json_extract(args_json, '$.scan_run_id') AS INTEGER) = ?
         ORDER BY id DESC
         LIMIT 1
-        """
+        """,
+        (scan_run_id,),
     ).fetchone()
     if row is None:
         return {
@@ -660,6 +829,7 @@ def write_csv(path: Path, fieldnames: list[str], rows) -> None:
         writer.writeheader()
         for row in rows:
             writer.writerow({
-                field: row[field]
+                field: sanitize_csv_cell(row[field])
                 for field in fieldnames
             })
+    ensure_private_file(path)

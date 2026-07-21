@@ -1,17 +1,27 @@
 import csv
+import json
+import os
 import re
 import zipfile
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
+from typing import BinaryIO
 from xml.etree import ElementTree
 
 from mcc.nas.config import NasConfig
 from mcc.nas.db import connect, fetch_files, latest_scan_run_id, log_audit, utc_now
-
+from mcc.nas.locking import workspace_locked
+from mcc.nas.safe_io import open_regular_file, open_regular_file_under
+from mcc.nas.security import classify_sensitivity, redact_text
 
 MAX_EXTRACT_CHARS = 50_000
 SUMMARY_CHARS = 800
+MAX_INPUT_BYTES = 100 * 1024 * 1024
+MAX_XML_MEMBER_BYTES = 10 * 1024 * 1024
+MAX_ZIP_RELEVANT_BYTES = 50 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 100
+MAX_PDF_PAGES = 500
 
 STOPWORDS = {
     "the",
@@ -49,6 +59,7 @@ class ExtractedText:
     error: str | None = None
 
 
+@workspace_locked("extract-text")
 def extract_text_for_scan(
     config: NasConfig,
     scan_run_id: int | None = None,
@@ -64,7 +75,6 @@ def extract_text_for_scan(
         for file_row in files:
             file_id = int(file_row["id"])
             suffix = str(file_row["suffix"]).lower()
-            path = config.raw_import_path / str(file_row["relative_path"])
 
             if not int(file_row["is_parseable"]):
                 unsupported += 1
@@ -75,7 +85,15 @@ def extract_text_for_scan(
                 )
             else:
                 try:
-                    extracted = extract_text(path, suffix)
+                    with open_regular_file_under(
+                        config.raw_import_path,
+                        str(file_row["relative_path"]),
+                    ) as file:
+                        extracted = extract_text_stream(
+                            file,
+                            suffix,
+                            os.fstat(file.fileno()).st_size,
+                        )
                     if extracted.status == "success":
                         processed += 1
                     else:
@@ -91,6 +109,16 @@ def extract_text_for_scan(
             text = extracted.text[:MAX_EXTRACT_CHARS]
             summary = summarize_text(text)
             keywords = ", ".join(extract_keywords(text))
+            security_input = " ".join(
+                [
+                    str(file_row["relative_path"]),
+                    str(file_row["name"]),
+                    summary,
+                    keywords,
+                ]
+            )
+            redaction = redact_text(security_input)
+            sensitivity = classify_sensitivity(security_input)
             connection.execute(
                 """
                 INSERT INTO text_extracts (
@@ -123,6 +151,32 @@ def extract_text_for_scan(
                     utc_now(),
                 ),
             )
+            connection.execute(
+                """
+                INSERT INTO document_security (
+                    file_id,
+                    sensitivity_level,
+                    redaction_count,
+                    redaction_categories_json,
+                    external_llm_allowed,
+                    classified_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_id) DO UPDATE SET
+                    sensitivity_level = excluded.sensitivity_level,
+                    redaction_count = excluded.redaction_count,
+                    redaction_categories_json = excluded.redaction_categories_json,
+                    external_llm_allowed = excluded.external_llm_allowed,
+                    classified_at = excluded.classified_at
+                """,
+                (
+                    file_id,
+                    sensitivity,
+                    redaction.redaction_count,
+                    json.dumps(redaction.categories, ensure_ascii=False),
+                    0,
+                    utc_now(),
+                ),
+            )
 
         connection.commit()
         status = "success" if errors == 0 else "partial"
@@ -148,38 +202,58 @@ def extract_text_for_scan(
 
 
 def extract_text(path: Path, suffix: str) -> ExtractedText:
+    with open_regular_file(path) as file:
+        return extract_text_stream(
+            file,
+            suffix,
+            os.fstat(file.fileno()).st_size,
+        )
+
+
+def extract_text_stream(
+    file: BinaryIO,
+    suffix: str,
+    size_bytes: int,
+) -> ExtractedText:
+    if size_bytes > MAX_INPUT_BYTES:
+        raise ValueError(
+            f"文件过大，拒绝解析: {size_bytes} bytes "
+            f"(上限 {MAX_INPUT_BYTES} bytes)"
+        )
+    file.seek(0)
+
     if suffix in {".txt", ".md"}:
         return ExtractedText(
             status="success",
-            text=path.read_text(encoding="utf-8", errors="replace"),
+            text=read_text_prefix(file),
         )
 
     if suffix == ".csv":
         return ExtractedText(
             status="success",
-            text=extract_csv_text(path),
+            text=extract_csv_text(file),
         )
 
     if suffix == ".docx":
         return ExtractedText(
             status="success",
-            text=extract_docx_text(path),
+            text=extract_docx_text(file),
         )
 
     if suffix == ".xlsx":
         return ExtractedText(
             status="success",
-            text=extract_xlsx_text(path),
+            text=extract_xlsx_text(file),
         )
 
     if suffix == ".pptx":
         return ExtractedText(
             status="success",
-            text=extract_pptx_text(path),
+            text=extract_pptx_text(file),
         )
 
     if suffix == ".pdf":
-        return extract_pdf_text(path)
+        return extract_pdf_text(file)
 
     return ExtractedText(
         status="unsupported",
@@ -188,59 +262,106 @@ def extract_text(path: Path, suffix: str) -> ExtractedText:
     )
 
 
-def extract_csv_text(path: Path) -> str:
-    raw = path.read_text(encoding="utf-8", errors="replace")
+def extract_csv_text(file: BinaryIO | Path) -> str:
+    if isinstance(file, Path):
+        with open_regular_file(file) as opened:
+            return extract_csv_text(opened)
     output = StringIO()
-    reader = csv.reader(StringIO(raw))
+    file.seek(0)
+    decoded = file.read(MAX_EXTRACT_CHARS * 4).decode("utf-8", errors="replace")
+    reader = csv.reader(StringIO(decoded, newline=""))
     for row in reader:
         output.write(" ".join(cell.strip() for cell in row if cell.strip()))
         output.write("\n")
+        if output.tell() >= MAX_EXTRACT_CHARS:
+            break
     return output.getvalue()
 
 
-def extract_docx_text(path: Path) -> str:
-    with zipfile.ZipFile(path) as archive:
-        xml = archive.read("word/document.xml")
+def extract_docx_text(file: BinaryIO | Path) -> str:
+    if isinstance(file, Path):
+        with open_regular_file(file) as opened:
+            return extract_docx_text(opened)
+    file.seek(0)
+    with zipfile.ZipFile(file) as archive:
+        xml = read_safe_zip_member(archive, "word/document.xml")
     return xml_text(xml)
 
 
-def extract_xlsx_text(path: Path) -> str:
+def extract_xlsx_text(file: BinaryIO | Path) -> str:
+    if isinstance(file, Path):
+        with open_regular_file(file) as opened:
+            return extract_xlsx_text(opened)
     texts: list[str] = []
-    with zipfile.ZipFile(path) as archive:
+    total_bytes = 0
+    file.seek(0)
+    with zipfile.ZipFile(file) as archive:
         names = archive.namelist()
         for name in names:
             if name == "xl/sharedStrings.xml" or (
                 name.startswith("xl/worksheets/")
                 and name.endswith(".xml")
             ):
-                texts.append(xml_text(archive.read(name)))
+                xml = read_safe_zip_member(archive, name)
+                total_bytes += len(xml)
+                if total_bytes > MAX_ZIP_RELEVANT_BYTES:
+                    raise ValueError("XLSX 可解析 XML 总大小超过安全上限。")
+                texts.append(xml_text(xml))
+                if sum(len(part) for part in texts) >= MAX_EXTRACT_CHARS:
+                    break
     return "\n".join(part for part in texts if part)
 
 
-def extract_pptx_text(path: Path) -> str:
+def extract_pptx_text(file: BinaryIO | Path) -> str:
+    if isinstance(file, Path):
+        with open_regular_file(file) as opened:
+            return extract_pptx_text(opened)
     texts: list[str] = []
-    with zipfile.ZipFile(path) as archive:
+    total_bytes = 0
+    file.seek(0)
+    with zipfile.ZipFile(file) as archive:
         for name in sorted(archive.namelist()):
             if name.startswith("ppt/slides/slide") and name.endswith(".xml"):
-                texts.append(xml_text(archive.read(name)))
+                xml = read_safe_zip_member(archive, name)
+                total_bytes += len(xml)
+                if total_bytes > MAX_ZIP_RELEVANT_BYTES:
+                    raise ValueError("PPTX 可解析 XML 总大小超过安全上限。")
+                texts.append(xml_text(xml))
+                if sum(len(part) for part in texts) >= MAX_EXTRACT_CHARS:
+                    break
     return "\n".join(part for part in texts if part)
 
 
-def extract_pdf_text(path: Path) -> ExtractedText:
+def extract_pdf_text(file: BinaryIO | Path) -> ExtractedText:
+    if isinstance(file, Path):
+        with open_regular_file(file) as opened:
+            return extract_pdf_text(opened)
     try:
         from pypdf import PdfReader
-    except ImportError as exc:
+    except ImportError:
         return ExtractedText(
             status="unsupported",
             text="",
             error="缺少 pypdf 依赖，无法解析 PDF。",
         )
 
-    reader = PdfReader(str(path))
-    texts = [
-        page.extract_text() or ""
-        for page in reader.pages
-    ]
+    file.seek(0)
+    reader = PdfReader(file)
+    if reader.is_encrypted:
+        raise ValueError("不支持未解密的 PDF。")
+    if len(reader.pages) > MAX_PDF_PAGES:
+        raise ValueError(
+            f"PDF 页数超过安全上限: {len(reader.pages)} > {MAX_PDF_PAGES}"
+        )
+
+    texts: list[str] = []
+    extracted_chars = 0
+    for page in reader.pages:
+        text = page.extract_text() or ""
+        texts.append(text)
+        extracted_chars += len(text)
+        if extracted_chars >= MAX_EXTRACT_CHARS:
+            break
     return ExtractedText(
         status="success",
         text="\n".join(texts),
@@ -256,6 +377,35 @@ def xml_text(xml: bytes) -> str:
         if text and text.strip()
     ]
     return "\n".join(parts)
+
+
+def read_text_prefix(file: BinaryIO) -> str:
+    file.seek(0)
+    return file.read(MAX_EXTRACT_CHARS * 4).decode(
+        "utf-8",
+        errors="replace",
+    )[:MAX_EXTRACT_CHARS]
+
+
+def read_safe_zip_member(archive: zipfile.ZipFile, name: str) -> bytes:
+    info = archive.getinfo(name)
+    if info.file_size > MAX_XML_MEMBER_BYTES:
+        raise ValueError(
+            f"ZIP 成员解压后过大: {name} ({info.file_size} bytes)"
+        )
+    if info.compress_size == 0:
+        ratio = float("inf") if info.file_size else 1.0
+    else:
+        ratio = info.file_size / info.compress_size
+    if ratio > MAX_ZIP_COMPRESSION_RATIO:
+        raise ValueError(
+            f"ZIP 成员压缩比异常: {name} ({ratio:.1f}x)"
+        )
+    with archive.open(info) as member:
+        data = member.read(MAX_XML_MEMBER_BYTES + 1)
+    if len(data) > MAX_XML_MEMBER_BYTES:
+        raise ValueError(f"ZIP 成员超过安全上限: {name}")
+    return data
 
 
 def summarize_text(text: str) -> str:
@@ -283,4 +433,3 @@ def extract_keywords(text: str, limit: int = 12) -> list[str]:
             key=lambda item: (-item[1], item[0]),
         )[:limit]
     ]
-

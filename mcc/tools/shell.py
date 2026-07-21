@@ -1,7 +1,6 @@
 import subprocess
 from dataclasses import dataclass
 
-
 DANGEROUS_COMMANDS = [
     "rm -rf",
     "shutdown",

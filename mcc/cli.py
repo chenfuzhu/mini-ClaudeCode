@@ -1,28 +1,22 @@
-import typer
 import json
-
-
 from dataclasses import asdict, is_dataclass
 from typing import Any
-from rich.console import Console
+
+import typer
 from pydantic import BaseModel
+from rich.console import Console
 from rich.syntax import Syntax
 
-
-from mcc.tools.list_files import list_files
-from mcc.tools.read_file import read_file
-from mcc.tools.shell import run_shell
-from mcc.tools.registry import create_default_registry
-
+from mcc.nas.cli import nas_app
 from mcc.runtime.executor import ToolExecutor
 from mcc.runtime.permissions import PermissionPolicy
-from mcc.runtime.types import ToolCall, ToolResult
-
+from mcc.runtime.types import ToolCall
+from mcc.tools.list_files import list_files
+from mcc.tools.read_file import read_file
+from mcc.tools.registry import create_default_registry
+from mcc.tools.shell import run_shell
 from mcc.utils.diff import build_file_diff
 from mcc.utils.tree import build_file_tree
-from mcc.nas.cli import nas_app
-
-
 
 app = typer.Typer(
     help="NAS Document Governance Agent command line interface.",
@@ -115,7 +109,7 @@ def shell(
     command: str = typer.Argument(..., help="Shell command to run."),
     timeout: int = typer.Option(30, "--timeout", help="Command timeout in seconds."),
 ):
-    """Run a shell command safely."""
+    """Run an explicit operator-provided shell command (not sandboxed)."""
     try:
         result = run_shell(command=command, timeout=timeout)
     except Exception as exc:

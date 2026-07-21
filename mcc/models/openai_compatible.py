@@ -9,7 +9,6 @@ from typing import Any, Literal
 from mcc.models.base import ChatMessage, ModelAdapter, ModelResponse
 from mcc.runtime.types import ToolCall
 
-
 ApiMode = Literal["chat", "responses"]
 JsonDict = dict[str, Any]
 HttpPost = Callable[[str, dict[str, str], JsonDict, float], JsonDict]

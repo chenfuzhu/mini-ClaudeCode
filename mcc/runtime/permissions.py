@@ -3,6 +3,7 @@ from typing import Any
 
 from mcc.utils.paths import resolve_workspace_path
 
+
 class PermissionDecision(str, Enum):
     ALLOW = "allow"
     ASK = "ask"
@@ -27,8 +28,21 @@ class PermissionPolicy:
         tool_name: str,
         arguments: dict[str, Any],
     ) -> PermissionDecision:
-        # 只读工具默认允许
-        if tool_name in {"read_file", "list_files"}:
+        # 只读工具仅允许访问当前工作区。
+        if tool_name == "read_file":
+            path = str(arguments.get("path", ""))
+            try:
+                resolve_workspace_path(path)
+            except PermissionError:
+                return PermissionDecision.DENY
+            return PermissionDecision.ALLOW
+
+        if tool_name == "list_files":
+            root = str(arguments.get("root", "."))
+            try:
+                resolve_workspace_path(root)
+            except PermissionError:
+                return PermissionDecision.DENY
             return PermissionDecision.ALLOW
 
         # 写文件：项目内路径需要确认
